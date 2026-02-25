@@ -1,4 +1,4 @@
-# Throws Tracker By Uday Thakran
+# KinemathX By Uday Thakran
 
 Coach Command Center web app + CLI for capturing throwing sessions, analysing workload/readiness, forecasting trends, and generating coaching reports across javelin, discus, shot, hammer (plus custom events).
 
