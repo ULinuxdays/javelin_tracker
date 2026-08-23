@@ -8,7 +8,11 @@ from javelin_tracker.metrics import (
     compute_weekly_summary,
     sessions_to_dataframe,
 )
-from javelin_tracker.services import build_summary_report, generate_plots
+from javelin_tracker.services import (
+    _summary_row_from_record,
+    build_summary_report,
+    generate_plots,
+)
 
 
 def _make_sessions() -> list[dict[str, object]]:
@@ -124,6 +128,23 @@ def test_summary_report_includes_event_rollup() -> None:
     assert report.rollup_rows, "Expected all-event rollup rows when no event filter is provided."
     assert any(row.event == "discus" for row in report.rows)
     assert sum(row.sessions for row in report.rollup_rows) == report.total_sessions
+
+
+def test_summary_row_normalises_missing_team() -> None:
+    row = _summary_row_from_record(
+        {
+            "athlete": "esha",
+            "event": "javelin",
+            "label": "2024-W18",
+            "sessions": 1,
+            "team": float("nan"),
+        },
+        set(),
+        scope="event",
+        event="javelin",
+    )
+
+    assert row.team is None
 
 
 def test_generate_plots_include_event_labels(tmp_path, monkeypatch) -> None:

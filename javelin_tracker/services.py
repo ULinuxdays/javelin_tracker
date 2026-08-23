@@ -667,7 +667,11 @@ def _summary_row_from_record(
     strain_7d = _as_optional_float(record.get("strain_7d"))
     risk_flag = str(record.get("risk_flag") or "").upper()
     athlete = str(record.get("athlete") or DEFAULT_ATHLETE_PLACEHOLDER)
-    team = record.get("team") or None
+    team_value = record.get("team")
+    if team_value is None or pd.isna(team_value):
+        team = None
+    else:
+        team = str(team_value).strip() or None
 
     marker_parts: list[str] = []
     pb_key_primary = (athlete, event if scope == "event" else "all", primary_label)

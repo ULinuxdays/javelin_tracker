@@ -1,6 +1,6 @@
 """javelin_tracker package."""
 
-from importlib import metadata
+from importlib import import_module, metadata
 from typing import Any
 
 try:
@@ -17,7 +17,5 @@ def __getattr__(name: str) -> Any:  # pragma: no cover - exercised indirectly
 
         return app
     if name == "biomechanics":
-        from . import biomechanics
-
-        return biomechanics
+        return import_module(".biomechanics", __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
