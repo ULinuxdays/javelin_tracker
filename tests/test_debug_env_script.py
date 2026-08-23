@@ -20,7 +20,7 @@ def test_debug_env_freeze_filters_editables_and_sorts(tmp_path: Path) -> None:
     assert "requests==2.32.5" in filtered
     assert not any(line.startswith("-e ") for line in filtered)
     assert not any("file://" in line for line in filtered)
-    assert len([l for l in filtered if l.lower().startswith("numpy==")]) == 1
+    assert len([line for line in filtered if line.lower().startswith("numpy==")]) == 1
     assert filtered == sorted(filtered, key=lambda s: s.lower())
 
 
@@ -42,4 +42,3 @@ def test_debug_env_parse_lock_reads_versions(tmp_path: Path) -> None:
     parsed = de._parse_lock(lock)
     assert parsed["numpy"] == "2.2.6"
     assert parsed["opencv-python"] == "4.12.0.88"
-

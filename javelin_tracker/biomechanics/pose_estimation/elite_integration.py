@@ -11,7 +11,6 @@ This module provides a unified interface for the pipeline to use.
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -22,7 +21,6 @@ from .elite_calibration import (
     CalibrationProfile,
     get_calibration_profile,
     init_calibration,
-    BONE_PAIRS,
 )
 from .elite_velocity_model import (
     EliteVelocityModel,
@@ -386,16 +384,16 @@ if __name__ == "__main__":
     # Process with elite models
     corrected, analysis = process_landmarks_with_elite_models(landmarks, fps)
 
-    print(f"\nThrow Analysis:")
+    print("\nThrow Analysis:")
     print(f"  Total frames: {analysis.total_frames}")
     print(f"  Phases detected: {analysis.phases_detected}")
     print(f"  Phase transitions: {len(analysis.phase_transitions)}")
     print(f"  Anomaly rate: {analysis.anomaly_rate:.2%}")
 
-    print(f"\n  Peak velocities:")
+    print("\n  Peak velocities:")
     for joint, vel in sorted(analysis.peak_velocities.items()):
         print(f"    {joint}: {vel:.3f}")
 
-    print(f"\n  Phase transitions:")
+    print("\n  Phase transitions:")
     for frame_idx, from_phase, to_phase in analysis.phase_transitions[:10]:
         print(f"    Frame {frame_idx}: {from_phase} -> {to_phase}")

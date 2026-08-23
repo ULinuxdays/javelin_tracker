@@ -9,7 +9,7 @@ Uses smoothed landmarks to derive joint velocities and identify phase boundaries
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np

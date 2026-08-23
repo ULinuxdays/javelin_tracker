@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any, Mapping, MutableMapping, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Sequence, Tuple
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parents[3] / "config" / "feedback_rules.json"
 

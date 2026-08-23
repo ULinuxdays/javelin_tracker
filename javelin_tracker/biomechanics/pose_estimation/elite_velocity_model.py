@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -493,21 +492,21 @@ if __name__ == "__main__":
     print("Building velocity model from elite data...")
     model = init_velocity_model(poses_dir)
 
-    print(f"\nVelocity Model Summary:")
+    print("\nVelocity Model Summary:")
     print(f"  Phases: {list(model.phases.keys())}")
     print(f"  Velocity bounds for: {list(model.velocity_bounds.keys())}")
     print(f"  Coordination patterns: {len(model.coordination)}")
     print(f"  Release velocity threshold: {model.release_velocity_threshold:.3f}")
 
-    print(f"\nPhase Timing:")
+    print("\nPhase Timing:")
     for name, phase in model.phases.items():
         print(f"  {name}: {phase.avg_duration_ms:.1f}ms ± {phase.std_duration_ms:.1f}ms")
 
-    print(f"\nVelocity Bounds:")
+    print("\nVelocity Bounds:")
     for joint, bounds in model.velocity_bounds.items():
         print(f"  {joint}: {bounds.mean_speed:.3f} ± {bounds.std_speed:.3f} (range: {bounds.min_speed:.3f}-{bounds.max_speed:.3f})")
 
-    print(f"\nCoordination Patterns:")
+    print("\nCoordination Patterns:")
     for coord in model.coordination:
         print(f"  {coord.joint1} <-> {coord.joint2}: corr={coord.expected_correlation:.3f} ± {coord.correlation_tolerance:.3f}")
 

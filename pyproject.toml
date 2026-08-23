@@ -42,7 +42,9 @@ Repository = "https://github.com/uday/Javelin.git"
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
-  "ruff>=0.6",
+  "ruff==0.16.4",
+  "opencv-python-headless>=4.8.0",
+  "scipy>=1.10.0",
   "build>=1.2",
   "twine>=5.1",
 ]
@@ -56,4 +58,8 @@ packages = ["javelin_tracker", "javelin_tracker.webapp"]
 
 [tool.ruff]
 line-length = 88
-target-version = "py312"
+target-version = "py39"
+extend-exclude = ["build", "dist", ".venv*", "*.egg-info"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

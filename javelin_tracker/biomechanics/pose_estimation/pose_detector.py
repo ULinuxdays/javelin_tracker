@@ -16,8 +16,6 @@ when VIDEO mode tracking is unreliable).
 
 from __future__ import annotations
 
-import logging
-import os
 import shutil
 import sys
 import threading
@@ -27,8 +25,12 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 import cv2
-import mediapipe as mp
 import numpy as np
+
+try:
+    import mediapipe as mp
+except ImportError:  # Optional dependency; required only for pose inference.
+    mp = None  # type: ignore[assignment]
 
 from javelin_tracker.biomechanics import BIOMECHANICS_LOGGER
 from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_KEY_JOINTS, POSE_LANDMARKS

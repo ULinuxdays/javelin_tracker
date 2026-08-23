@@ -168,7 +168,7 @@ def test_flask_upload_endpoint_creates_job(monkeypatch, tmp_path):
     data = {
         "file": (BytesIO(b"data"), "video.mp4"),
     }
-    resp = client.post(f"/api/sessions/abc/upload-video", data=data, content_type="multipart/form-data")
+    resp = client.post("/api/sessions/abc/upload-video", data=data, content_type="multipart/form-data")
     assert resp.status_code == 200
     payload = resp.get_json()
     assert payload["status"] == "processing"

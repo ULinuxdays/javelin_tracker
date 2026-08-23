@@ -11,14 +11,12 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
 
 logger = logging.getLogger(__name__)
 
@@ -640,17 +638,17 @@ if __name__ == "__main__":
     print("Building phase-specific model from elite data...")
     model = init_phase_model(poses_dir)
 
-    print(f"\nPhase-Specific Model Summary:")
+    print("\nPhase-Specific Model Summary:")
     print(f"  Joints with profiles: {len(model.joint_profiles)}")
     print(f"  Transition patterns: {len(model.transitions)}")
     print(f"  Phase constraints: {len(model.constraints)}")
 
-    print(f"\nPhase Durations (from elite throws):")
+    print("\nPhase Durations (from elite throws):")
     for phase_name, stats in model.phase_durations.items():
         if isinstance(stats, dict) and "mean_ms" in stats:
             print(f"  {phase_name}: {stats['mean_ms']:.1f}ms ± {stats['std_ms']:.1f}ms (n={stats['n_samples']})")
 
-    print(f"\nTransition Patterns:")
+    print("\nTransition Patterns:")
     for trans in model.transitions:
         print(f"  {trans.from_phase.value} -> {trans.to_phase.value}:")
         print(f"    Velocity threshold: {trans.velocity_threshold:.3f}")
@@ -658,7 +656,7 @@ if __name__ == "__main__":
         if trans.joint_velocities.get("right_wrist"):
             print(f"    Wrist velocity at transition: {trans.joint_velocities['right_wrist']:.3f}")
 
-    print(f"\nVelocity Profiles by Phase (right_wrist):")
+    print("\nVelocity Profiles by Phase (right_wrist):")
     wrist_profiles = model.joint_profiles.get("right_wrist", {})
     for phase_name, profile in wrist_profiles.items():
         print(f"  {phase_name}: vel={profile.velocity_mean:.3f} ± {profile.velocity_std:.3f}")

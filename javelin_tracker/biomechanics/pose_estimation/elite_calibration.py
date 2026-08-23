@@ -11,7 +11,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 
@@ -437,7 +437,6 @@ def init_calibration(poses_dir: Optional[Path] = None) -> CalibrationProfile:
 
 if __name__ == "__main__":
     # CLI for generating calibration profile
-    import sys
 
     logging.basicConfig(level=logging.INFO)
 
@@ -450,16 +449,16 @@ if __name__ == "__main__":
     save_calibration_profile(profile, output_path)
 
     print(f"\nCalibration profile saved to: {output_path}")
-    print(f"\nSummary:")
+    print("\nSummary:")
     print(f"  Bone lengths analyzed: {len(profile.bone_lengths)}")
     print(f"  Joint angles analyzed: {len(profile.joint_angles)}")
     print(f"  Max bone length change: {profile.max_bone_length_change:.3f}")
     print(f"  Max displacement/frame: {profile.max_displacement_per_frame:.3f}")
 
-    print(f"\nBone length statistics:")
+    print("\nBone length statistics:")
     for name, stats in sorted(profile.bone_lengths.items()):
         print(f"  {name}: mean={stats.mean:.4f} std={stats.std:.4f} (n={stats.samples})")
 
-    print(f"\nJoint angle statistics (degrees):")
+    print("\nJoint angle statistics (degrees):")
     for name, stats in sorted(profile.joint_angles.items()):
         print(f"  {name}: mean={stats.mean:.1f}° std={stats.std:.1f}° range=[{stats.min:.1f}°, {stats.max:.1f}°]")

@@ -18,22 +18,19 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 
 from .elite_calibration import (
-    CalibrationProfile,
     get_calibration_profile,
     init_calibration,
 )
 from .elite_velocity_model import (
-    EliteVelocityModel,
     get_velocity_model,
     init_velocity_model,
 )
 from .phase_specific_model import (
-    PhaseSpecificModel,
     get_phase_model,
     init_phase_model,
 )
 from .calibrated_postprocessor import CalibratedPostProcessor
-from .phase_aware_enforcer import PhaseAwareEnforcer, PhaseValidationResult
+from .phase_aware_enforcer import PhaseAwareEnforcer
 
 logger = logging.getLogger(__name__)
 
@@ -389,28 +386,28 @@ if __name__ == "__main__":
     corrected, summary = process_throw_with_elite_pipeline(landmarks, fps)
 
     print(f"\n{'='*60}")
-    print(f"ELITE-TRAINED PIPELINE SUMMARY")
+    print("ELITE-TRAINED PIPELINE SUMMARY")
     print(f"{'='*60}")
 
-    print(f"\nThrow Analysis:")
+    print("\nThrow Analysis:")
     print(f"  Total frames: {summary.total_frames}")
     print(f"  Phases detected: {summary.phases_detected}")
     print(f"  Phase transitions: {len(summary.phase_transitions)}")
     print(f"  Release frame: {summary.release_frame}")
 
-    print(f"\nQuality Metrics:")
+    print("\nQuality Metrics:")
     print(f"  Average joint score: {summary.avg_joint_score:.2%}")
     print(f"  Average phase confidence: {summary.avg_phase_confidence:.2%}")
     print(f"  Peak wrist velocity: {summary.peak_wrist_velocity:.3f}")
 
-    print(f"\nCorrections & Violations:")
+    print("\nCorrections & Violations:")
     print(f"  Total violations: {summary.total_violations}")
     print(f"  Total corrections: {summary.total_corrections}")
 
-    print(f"\nPhase Durations:")
+    print("\nPhase Durations:")
     for phase, duration in summary.phase_durations.items():
         print(f"  {phase}: {duration:.1f}ms")
 
-    print(f"\nPhase Transitions:")
+    print("\nPhase Transitions:")
     for trans in summary.phase_transitions:
         print(f"  Frame {trans['frame']}: {trans['from']} -> {trans['to']}")

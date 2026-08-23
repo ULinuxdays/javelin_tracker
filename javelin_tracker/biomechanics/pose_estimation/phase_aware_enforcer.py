@@ -7,7 +7,6 @@ by using learned elite patterns for each throw phase.
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -17,9 +16,6 @@ import numpy as np
 from .phase_specific_model import (
     PhaseSpecificModel,
     ThrowPhase,
-    JointPhaseProfile,
-    PhaseConstraints,
-    PhaseTransitionProfile,
     get_phase_model,
     init_phase_model,
     LANDMARKS,
@@ -187,18 +183,9 @@ class PhaseAwareEnforcer:
         if frames_in_phase < min_frames:
             return None
 
-        # Get phase durations from model for better thresholds
-        phase_dur = self.model.phase_durations.get(self.current_phase, {})
-        expected_duration_ms = phase_dur.get("mean_ms", 1000)
-        expected_frames = int(expected_duration_ms / (1000.0 / self.fps))
-
         for trans in self.model.transitions:
             if trans.from_phase != current:
                 continue
-
-            # Dynamic threshold based on velocity history
-            base_threshold = trans.velocity_threshold
-            direction = trans.velocity_direction
 
             # Approach -> Wind-up: Look for significant velocity increase
             if current == ThrowPhase.APPROACH:
@@ -570,13 +557,13 @@ if __name__ == "__main__":
 
     summary = enforcer.get_phase_summary()
 
-    print(f"\nPhase-Aware Enforcement Summary:")
+    print("\nPhase-Aware Enforcement Summary:")
     print(f"  Total frames: {summary['total_frames']}")
     print(f"  Transitions: {summary['transitions']}")
     print(f"  Violations detected: {summary['violations']}")
     print(f"  Corrections applied: {summary['corrections']}")
     print(f"  Final phase: {summary['current_phase']}")
 
-    print(f"\n  Phase transitions:")
+    print("\n  Phase transitions:")
     for event in summary['transition_events'][:10]:
         print(f"    Frame {event['frame']}: {event['from']} -> {event['to']} (vel={event['velocity']:.3f})")

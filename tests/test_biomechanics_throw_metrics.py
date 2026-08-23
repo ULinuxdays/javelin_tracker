@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 
-import numpy as np
 import pytest
 
 from javelin_tracker.biomechanics.metrics.throw_metrics import compute_throw_metrics

@@ -19,9 +19,8 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional
 
 from javelin_tracker.biomechanics.comparison.scoring import get_metric_description, get_metric_weight
 from javelin_tracker.biomechanics.feedback.rules import evaluate_rules, load_rules_config

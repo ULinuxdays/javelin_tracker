@@ -50,14 +50,16 @@ Requires-Dist: pyarrow>=10.0
 Requires-Dist: Flask>=3.0
 Provides-Extra: dev
 Requires-Dist: pytest>=8.0; extra == "dev"
-Requires-Dist: ruff>=0.6; extra == "dev"
+Requires-Dist: ruff==0.16.4; extra == "dev"
+Requires-Dist: opencv-python-headless>=4.8.0; extra == "dev"
+Requires-Dist: scipy>=1.10.0; extra == "dev"
 Requires-Dist: build>=1.2; extra == "dev"
 Requires-Dist: twine>=5.1; extra == "dev"
 Dynamic: license-file
 
-# Throws Tracker
+# KinemathX By Uday Thakran
 
-Command-line toolkit for capturing throwing sessions, analysing workload, and generating coaching/research reports across javelin, discus, shot, hammer (plus custom events).
+Coach Command Center web app + CLI for capturing throwing sessions, analysing workload/readiness, forecasting trends, and generating coaching reports across javelin, discus, shot, hammer (plus custom events).
 
 [![CI](https://github.com/uday/Javelin/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/uday/Javelin/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/badge/PyPI-not--published-lightgrey?logo=pypi)](#installation)
@@ -65,16 +67,17 @@ Command-line toolkit for capturing throwing sessions, analysing workload, and ge
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Status: Alpha](https://img.shields.io/badge/status-alpha-yellow.svg)](CHANGELOG.md)
 
-Note: The CLI binary is available as both `javelin` and `throws`. The package was formerly published as `javelin-tracker` and is now `throws-tracker`.
+Note: The CLI binary is available as both `javelin` and `throws`. The web app lives under `javelin_tracker/webapp`. The package was formerly published as `javelin-tracker` and is now `throws-tracker`.
 
 ## Highlights
 
 - Multi-event tracking with configurable allowlist (defaults: javelin, discus, shot, hammer)
 - Session-RPE workload plus ACWR (rolling and EWMA) and PB flags
-- Multi-athlete workflows with role-based scoping (coach vs athlete)
-- Exports with provenance (CSV, Parquet, JSON + metadata)
-- Plots and weekly PDF reports for athletes/events
-- Import/migration for legacy logs; deterministic demo datasets
+- Multi-athlete workflows with teams and role-based scoping (head coach, assistants)
+- Web app: dashboard + analytics with load/readiness tooltips, fast session logging with templates, team-aware logs, weight room planner/logs, ThrowAI forecasts with explanations, reports UI, privacy/help pages
+- Biomechanics video analysis (experimental): drag & drop upload, pose + kinematic metrics, elite reference comparisons, coaching cues
+- Exports with provenance (CSV, Parquet, JSON + metadata); weekly PDF reports
+- Import/migration for legacy logs; deterministic demo datasets; CSV roster/session import
 - Optional SQLite-backed athlete profile, strength logs, and metric forecasting
 
 ## Installation
@@ -124,6 +127,22 @@ Bootstrap a sandbox dataset with:
 python -m javelin_tracker seed --source demo/demo_sessions.json --force
 ```
 
+## Biomechanics (video analysis, experimental)
+
+- Web app: open `/biomechanics` for drag & drop analysis, or open a session detail and click “View Biomechanics”.
+- Install pose deps: `pip install -r requirements.txt` (includes `opencv-python` + `mediapipe`).
+- Dev run (hot reload) on port 5001: `PORT=5001 FLASK_DEBUG=1 ./scripts/dev_webapp.sh`
+- Tracking quality knobs: `THROWS_TRACKER_POSE_LANDMARKER_MODEL_VARIANT=heavy|full|lite`, `THROWS_TRACKER_POSE_TIME_SCALE`, `THROWS_TRACKER_POSE_ASSUMED_FPS`.
+
+### Debugging tracking issues (repro harness)
+
+For deterministic reproduction of “anchor points don’t attach to joints” and other tracking bugs, use:
+- `debug_assets/README.md`
+- `scripts/biomech_repro.py` (`register`, `validate`, `run`)
+- `scripts/pose_probe_single_frame.py` (single-frame pose inference probe; writes to `debug_outputs/`)
+- `docs/biomechanics_web_ui_path.md` (maps the exact upload→pose→overlay code path)
+- `docs/debug_env.md` + `scripts/debug_env.py` (freeze/verify dependency versions)
+
 ## Web app deployment (coaches/programs)
 
 ### Configuration
@@ -160,6 +179,33 @@ Data is stored in SQLite by default. Schema changes are applied automatically at
 - Use HTTPS in production and set `SESSION_COOKIE_SECURE=1`.
 - Restrict imports/exports and team/role management to head coach roles.
 
+## Web app features (Coach Command Center)
+
+- **Dashboard & Analytics**
+  - Hero metrics (PBs, sessions, load in AU, ACWR risk flags) with tooltips explaining how load/readiness is calculated.
+  - Load/readiness help page (`/help/metrics`) linked throughout.
+  - Demo data preview is clearly labeled and removed once real sessions/athletes are added.
+- **Sessions & Logs**
+  - Fast logging with templates (competition/technical/heavy), Save & Stay / Save & New, sticky recent fields.
+  - Team-aware logs and filters; responsive mobile tables.
+  - Inline validation (required fields, RPE ranges) and toasts for success/error.
+- **Teams & Roles**
+  - Teams table (multi-team programs) with team filters across dashboard/logs/analytics/reports.
+  - Roles: head coach (full access, imports/exports/teams), assistants (limited), trainer/S&C planned.
+- **Athletes**
+  - Roster with team assignment, height/weight/BMI, strength benchmarks; inline errors and empty-state guidance.
+- **Imports/Exports**
+  - CSV roster import; session import; CSV export of sessions. Restricted to head coach.
+- **Weight Room**
+  - Daily plan, quick log, manual lift entry, and strength log table; demo notice clears with real data.
+- **ThrowAI (Forecasts)**
+  - Time-series forecasts per athlete/metric (throw distance, session load, etc.) with model selection (Holt/WLS/poly) and confidence (RMSE).
+  - Natural-language explanations of trends/magnitude; “How we calculate forecasts” link.
+- **Reports**
+  - Weekly PDF generation with team filters and window context; report status card; CLI summary refresh.
+- **Privacy & Health**
+  - Privacy page describing what’s stored and who can see it; `/health` endpoint for uptime checks.
+
 ## CLI overview
 
 - `log` – Record a session (best, per-throw distances, RPE, duration, notes, tags, event, athlete/team)
@@ -180,13 +226,13 @@ Forecast examples:
 
 ```bash
 # Resolve athlete from name or env; show table
-javelin forecast --athlete esha --metric throw_distance --days-ahead 10
+javelin forecast --athlete uday --metric throw_distance --days-ahead 10
 
 # JSON to stdout (machine-readable)
-javelin forecast --athlete esha --metric throw_distance --format json
+javelin forecast --athlete uday --metric throw_distance --format json
 
 # CSV to file
-javelin forecast --athlete esha --metric throw_distance --format csv --to export/esha_throw_fc.csv
+javelin forecast --athlete uday --metric throw_distance --format csv --to export/esha_throw_fc.csv
 ```
 
 ## Multi-athlete workflows

@@ -20,8 +20,6 @@ import json
 import os
 import re
 import shutil
-import sys
-import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -367,13 +365,6 @@ def _candidate_frames_for_export(pose_payload: dict[str, Any], *, max_frames: in
     frames = pose_payload.get("frames")
     if not isinstance(frames, list) or not frames:
         return []
-
-    # Prefer engaged window from metrics if available.
-    analysis_window = None
-    try:
-        analysis_window = pose_payload.get("analysis_window")  # not present in pose payload; metrics has it
-    except Exception:
-        analysis_window = None
 
     # Fallback: use last ~1.0s of the clip.
     fps = float((pose_payload.get("video_metadata") or {}).get("fps") or 30.0)

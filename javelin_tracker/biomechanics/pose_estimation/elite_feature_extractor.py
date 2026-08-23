@@ -11,11 +11,10 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 from scipy import signal
@@ -691,7 +690,6 @@ def compute_aggregate_elite_profile(features_dict: Dict[str, EliteThrowFeatures]
 
 
 if __name__ == "__main__":
-    import sys
 
     logging.basicConfig(level=logging.INFO)
 
@@ -712,21 +710,21 @@ if __name__ == "__main__":
     with open(aggregate_path, "w") as f:
         json.dump(aggregate, f, indent=2)
 
-    print(f"\nExtraction complete!")
+    print("\nExtraction complete!")
     print(f"  Individual features: {features_path}")
     print(f"  Aggregate profile: {aggregate_path}")
 
-    print(f"\nAggregate Summary:")
+    print("\nAggregate Summary:")
     print(f"  Total throws analyzed: {aggregate.get('n_throws', 0)}")
 
     if "stats" in aggregate:
-        print(f"\n  Key Statistics:")
+        print("\n  Key Statistics:")
         for key in ["wrist_peak_speed", "elbow_peak_speed", "release_peak_speed"]:
             if key in aggregate["stats"]:
                 s = aggregate["stats"][key]
                 print(f"    {key}: {s['mean']:.4f} ± {s['std']:.4f}")
 
     if "phase_timing" in aggregate:
-        print(f"\n  Phase Timing:")
+        print("\n  Phase Timing:")
         for phase, timing in aggregate["phase_timing"].items():
             print(f"    {phase}: {timing['avg_duration_ms']:.1f}ms ± {timing['std_duration_ms']:.1f}ms")

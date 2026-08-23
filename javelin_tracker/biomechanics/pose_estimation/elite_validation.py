@@ -11,13 +11,12 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 import numpy as np
 
-from .elite_trained_pipeline import EliteTrainedPipeline, ThrowSummary
+from .elite_trained_pipeline import EliteTrainedPipeline
 from .elite_feature_extractor import (
-    extract_features_from_landmarks,
     EliteThrowFeatures,
     ThrowPhase,
 )
@@ -557,7 +556,7 @@ if __name__ == "__main__":
         print(f"  Processing Speed: {report.performance_metrics.fps_achieved:.1f} FPS")
 
         if report.issues:
-            print(f"  Issues:")
+            print("  Issues:")
             for issue in report.issues[:3]:
                 print(f"    - {issue}")
 

@@ -36,11 +36,6 @@ from .services import (
     load_seed_payload,
     render_summary_table,
 )
-from javelin_tracker.biomechanics.database.elite_reference import (
-    compute_elite_reference_profile,
-    compute_style_profiles,
-    get_reference_value,
-)
 from javelin_tracker.biomechanics.elite_database.init_elite_database import REQUIRED_COLUMNS
 from javelin_tracker.biomechanics.database.validation import (
     exclude_throw,

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Mapping, Sequence, Tuple
+from typing import Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -141,14 +141,14 @@ def left_right_order_relation(
         return None
     if not (0 <= int(idx_left) < 33 and 0 <= int(idx_right) < 33):
         return None
-    l = landmarks[int(idx_left)]
-    r = landmarks[int(idx_right)]
-    cl = _finite_float(l[3]) or 0.0
-    cr = _finite_float(r[3]) or 0.0
+    left_landmark = landmarks[int(idx_left)]
+    right_landmark = landmarks[int(idx_right)]
+    cl = _finite_float(left_landmark[3]) or 0.0
+    cr = _finite_float(right_landmark[3]) or 0.0
     if float(cl) < float(min_confidence) or float(cr) < float(min_confidence):
         return None
-    pl = _as_pixel_xy(l, width=width, height=height)
-    pr = _as_pixel_xy(r, width=width, height=height)
+    pl = _as_pixel_xy(left_landmark, width=width, height=height)
+    pr = _as_pixel_xy(right_landmark, width=width, height=height)
     if pl is None or pr is None:
         return None
     if float(pl[0]) == float(pr[0]):
@@ -320,4 +320,3 @@ __all__ = [
     "left_right_swap_decisions",
     "apply_named_left_right_swaps",
 ]
-

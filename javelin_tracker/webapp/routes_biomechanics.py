@@ -5,7 +5,6 @@ import math
 import os
 import shutil
 import sqlite3
-import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor

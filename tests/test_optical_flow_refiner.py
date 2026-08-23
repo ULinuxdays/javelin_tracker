@@ -3,7 +3,7 @@ import pytest
 
 cv2 = pytest.importorskip("cv2")
 
-from javelin_tracker.biomechanics.pose_landmarks import POSE_LANDMARKS
+from javelin_tracker.biomechanics.pose_landmarks import POSE_LANDMARKS  # noqa: E402
 
 
 def _blank_landmarks() -> list[tuple[float, float, float, float]]:

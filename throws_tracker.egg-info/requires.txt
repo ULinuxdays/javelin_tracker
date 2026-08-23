@@ -8,6 +8,8 @@ Flask>=3.0
 
 [dev]
 pytest>=8.0
-ruff>=0.6
+ruff==0.16.4
+opencv-python-headless>=4.8.0
+scipy>=1.10.0
 build>=1.2
 twine>=5.1

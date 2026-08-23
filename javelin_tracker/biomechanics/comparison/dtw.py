@@ -12,7 +12,7 @@ environments where optional dependencies are not installed.
 from __future__ import annotations
 
 import math
-from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 import pandas as pd
