@@ -120,7 +120,13 @@ def register_routes(app: Flask) -> None:
     def index():
         if g.get("user"):
             return redirect(url_for("dashboard"))
-        return redirect(url_for("login"))
+        return redirect(url_for("landing"))
+
+    @app.route("/landing")
+    def landing():
+        if g.get("user"):
+            return redirect(url_for("dashboard"))
+        return render_template("landing.html")
 
     @app.route("/login", methods=["GET", "POST"])
     def login():

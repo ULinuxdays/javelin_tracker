@@ -110,6 +110,20 @@ THROWS_TRACKER_POSE_TIME_SCALE=0.25 \
 
 Outputs are written under `debug_assets/runs/<clip-stem>/...` (ignored by git).
 
+### Single-frame pose probe (minimal, deterministic)
+
+When the bug appears to be caused by **inference/config** (not smoothing or UI rendering), probe a single frame directly:
+
+```bash
+.venv/bin/python scripts/pose_probe_single_frame.py \
+  --video debug_assets/videos/debug_good_v1_*.mp4 \
+  --frame-idx 0 \
+  --write-annotated
+```
+
+- Writes JSONL + (optional) an annotated PNG to `debug_outputs/pose_probe/<video_stem>/...` (ignored by git).
+- Acceptance: `has_pose=true` and pixel coords fall within `[0..W/H]`.
+
 ### Acceptance criteria (repro)
 
 - Bug reproduces within **30 seconds** of running the pipeline on the “good” clip.

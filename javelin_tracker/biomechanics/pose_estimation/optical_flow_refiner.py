@@ -6,8 +6,11 @@ in practice by tracking points across frames via optical flow.
 
 This module provides an optional, lightweight refinement pass that:
 - Tracks landmark 2D positions with Lucas–Kanade optical flow.
-- Corrects left/right symmetric swaps based on temporal continuity.
 - Replaces implausible per-frame jumps with the optical-flow prediction.
+
+IMPORTANT: Left/right swap correction is handled EXCLUSIVELY by the pipeline
+(via javelin_tracker.biomechanics.utils.left_right). This module does NOT
+perform any L/R swap correction to avoid double-correction bugs.
 
 The refiner is intentionally conservative: it only intervenes when the current
 pose measurement is low-confidence or far from the optical-flow prediction.
@@ -15,24 +18,36 @@ pose measurement is low-confidence or far from the optical-flow prediction.
 
 from __future__ import annotations
 
+import logging
+import warnings
 from dataclasses import dataclass
-from typing import Iterable, List, Sequence, Tuple
+from typing import Iterable, List, Mapping, Sequence, Tuple
 
 import cv2
 import numpy as np
 
+from javelin_tracker.biomechanics.pose_landmarks import DISTAL_JOINTS_IDX
+from javelin_tracker.biomechanics.utils.left_right import DEFAULT_LR_PAIRS, apply_named_left_right_swaps, left_right_swap_decisions
 from javelin_tracker.env import get_env
+
+logger = logging.getLogger(__name__)
 
 
 LandmarkTuple = Tuple[float, float, float, float]  # (x, y, z, confidence) normalized xy
 
+_DISTAL_JOINT_SET = frozenset(int(i) for i in DISTAL_JOINTS_IDX)
+
 
 @dataclass
 class OpticalFlowRefineStats:
-    """Simple counters to help debug refinement behavior."""
+    """Simple counters to help debug refinement behavior.
+
+    Note: The `swaps` field is deprecated and always 0. Left/right swap
+    correction is now handled exclusively by the pipeline, not the refiner.
+    """
 
     frames: int = 0
-    swaps: int = 0
+    swaps: int = 0  # Deprecated: always 0, L/R swaps handled by pipeline
     replacements: int = 0
     flow_failures: int = 0
 
@@ -55,33 +70,8 @@ def _to_normalized_xy(px: float, py: float, *, width: int, height: int) -> Tuple
     return (float(np.clip(nx, 0.0, 1.0)), float(np.clip(ny, 0.0, 1.0)))
 
 
-def _swap_landmarks(landmarks: List[LandmarkTuple], idx_a: int, idx_b: int) -> None:
-    landmarks[idx_a], landmarks[idx_b] = landmarks[idx_b], landmarks[idx_a]
-
-
-def _pair_cost_px(
-    current: List[LandmarkTuple],
-    previous: List[LandmarkTuple],
-    idx_a: int,
-    idx_b: int,
-    *,
-    width: int,
-    height: int,
-) -> Tuple[float, float] | None:
-    cur_a = _as_pixel_xy(current[idx_a], width=width, height=height)
-    cur_b = _as_pixel_xy(current[idx_b], width=width, height=height)
-    prev_a = _as_pixel_xy(previous[idx_a], width=width, height=height)
-    prev_b = _as_pixel_xy(previous[idx_b], width=width, height=height)
-    if cur_a is None or cur_b is None or prev_a is None or prev_b is None:
-        return None
-    cur_a = np.array(cur_a, dtype=float)
-    cur_b = np.array(cur_b, dtype=float)
-    prev_a = np.array(prev_a, dtype=float)
-    prev_b = np.array(prev_b, dtype=float)
-
-    no_swap = float(np.linalg.norm(cur_a - prev_a) + np.linalg.norm(cur_b - prev_b))
-    swapped = float(np.linalg.norm(cur_a - prev_b) + np.linalg.norm(cur_b - prev_a))
-    return (no_swap, swapped)
+# NOTE: _swap_landmarks and _pair_cost_px were removed as they were only used
+# by the internal L/R swap correction which has been moved to the pipeline.
 
 
 def correct_symmetric_swaps(
@@ -92,37 +82,51 @@ def correct_symmetric_swaps(
     height: int,
     pairs: Sequence[tuple[int, int]] | None = None,
     min_improvement_px: float = 18.0,
+    min_confidence: float = 0.35,
 ) -> int:
     """Correct left/right swaps for common symmetric landmark pairs.
+
+    .. deprecated::
+        This function is deprecated and will be removed in a future version.
+        Use :func:`javelin_tracker.biomechanics.utils.left_right.left_right_swap_decisions`
+        and :func:`javelin_tracker.biomechanics.utils.left_right.apply_named_left_right_swaps`
+        directly instead. Left/right correction should only be performed once
+        in the pipeline, not in the optical flow refiner.
 
     Returns:
         Number of swaps applied.
     """
+    warnings.warn(
+        "correct_symmetric_swaps in optical_flow_refiner is deprecated. "
+        "Use javelin_tracker.biomechanics.utils.left_right functions directly. "
+        "L/R correction should only be done once in the pipeline.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     if len(landmarks) != 33 or len(previous_landmarks) != 33:
         return 0
 
-    default_pairs: Sequence[tuple[int, int]] = (
-        (11, 12),  # shoulders
-        (13, 14),  # elbows
-        (15, 16),  # wrists
-        (23, 24),  # hips
-        (25, 26),  # knees
-        (27, 28),  # ankles
-    )
-    use_pairs = pairs or default_pairs
+    # Prefer the named, javelin-relevant set by default, but allow callers to override.
+    use_pairs: Mapping[str, tuple[int, int]]
+    if pairs is None:
+        use_pairs = DEFAULT_LR_PAIRS
+    else:
+        use_pairs = {f"pair_{i}": (int(a), int(b)) for i, (a, b) in enumerate(pairs)}
 
-    swaps = 0
-    threshold = float(min_improvement_px)
-    for idx_a, idx_b in use_pairs:
-        costs = _pair_cost_px(landmarks, previous_landmarks, idx_a, idx_b, width=width, height=height)
-        if costs is None:
-            continue
-        no_swap, swapped = costs
-        # Apply swap only if it is meaningfully better (avoid flapping).
-        if swapped + threshold < no_swap:
-            _swap_landmarks(landmarks, idx_a, idx_b)
-            swaps += 1
-    return swaps
+    decisions = left_right_swap_decisions(
+        landmarks,
+        previous_landmarks,
+        width=int(width),
+        height=int(height),
+        pairs=use_pairs,
+        min_improvement_px=float(min_improvement_px),
+        min_confidence=float(min_confidence),
+        include_details=False,
+    )
+    to_swap = decisions.get("swaps") if isinstance(decisions, dict) else None
+    if not isinstance(to_swap, list) or not to_swap:
+        return 0
+    return int(apply_named_left_right_swaps(landmarks, pairs_to_swap=[str(n) for n in to_swap], pairs=use_pairs))
 
 
 class OpticalFlowLandmarkRefiner:
@@ -152,6 +156,41 @@ class OpticalFlowLandmarkRefiner:
         self._prev_landmarks = None
         self.stats = OpticalFlowRefineStats()
 
+    def update_landmarks(self, landmarks: List[LandmarkTuple]) -> None:
+        """Update the internal previous landmarks state.
+
+        Call this method after making external modifications to landmarks
+        (e.g., L/R swap correction in the pipeline) to keep the refiner's
+        internal state synchronized with the pipeline's state.
+
+        This ensures that the next frame's optical flow tracking uses the
+        correct (post-modification) landmarks as the reference point.
+
+        Args:
+            landmarks: The final landmarks after all pipeline modifications.
+                      Must be length 33. If not, the update is silently ignored.
+        """
+        if not isinstance(landmarks, list) or len(landmarks) != 33:
+            logger.warning(
+                "update_landmarks called with invalid landmarks (len=%s), ignoring",
+                len(landmarks) if isinstance(landmarks, list) else "N/A",
+            )
+            return
+        # Deep copy to avoid external mutation affecting internal state
+        self._prev_landmarks = [
+            (float(lm[0]), float(lm[1]), float(lm[2]), float(lm[3]))
+            for lm in landmarks
+        ]
+
+    def get_prev_landmarks(self) -> List[LandmarkTuple] | None:
+        """Return a copy of the current internal previous landmarks state.
+
+        Returns None if no previous landmarks are stored (first frame or after reset).
+        """
+        if self._prev_landmarks is None:
+            return None
+        return list(self._prev_landmarks)
+
     def _replace_threshold_px(self, width: int, height: int) -> float:
         return float(max(8.0, self.replace_distance_fraction * float(min(width, height))))
 
@@ -164,7 +203,7 @@ class OpticalFlowLandmarkRefiner:
             except Exception:
                 pass
         # More aggressive for distal joints that commonly snap under occlusion.
-        if int(idx) in {13, 14, 15, 16, 27, 28}:
+        if int(idx) in _DISTAL_JOINT_SET:
             return 1.75
         return 2.25
 
@@ -215,11 +254,16 @@ class OpticalFlowLandmarkRefiner:
             self._prev_landmarks = current
             return current
 
-        # 1) Fix left/right swaps based on continuity before flow gating.
-        swaps = correct_symmetric_swaps(current, self._prev_landmarks, width=width, height=height)
-        self.stats.swaps += int(swaps)
+        # NOTE: Left/right swap correction is handled EXCLUSIVELY by the pipeline
+        # (javelin_tracker.biomechanics.pose_estimation.pipeline). We do NOT perform
+        # any L/R swap correction here to avoid double-correction bugs that cause
+        # markers to link to false points.
+        #
+        # The optical flow refiner only handles:
+        # - Tracking landmarks via Lucas-Kanade optical flow
+        # - Replacing low-confidence/implausible jumps with flow predictions
 
-        # 2) Track previous landmarks forward with optical flow.
+        # Track previous landmarks forward with optical flow.
         prev_points: list[tuple[float, float]] = []
         indices: list[int] = []
         for idx, lm in enumerate(self._prev_landmarks[: self.max_points]):
@@ -231,44 +275,78 @@ class OpticalFlowLandmarkRefiner:
 
         if not prev_points:
             self.stats.flow_failures += 1
+            logger.debug("Optical flow: no valid previous points, skipping refinement")
             self._prev_gray = gray
             self._prev_landmarks = current
             return current
 
         prev_pts = np.array(prev_points, dtype=np.float32).reshape(-1, 1, 2)
-        next_pts, status, errors = cv2.calcOpticalFlowPyrLK(
+
+        # Lucas-Kanade parameters - tuned for pose landmark tracking
+        lk_params = dict(
+            winSize=(31, 31),  # Slightly smaller window for better precision
+            maxLevel=4,
+            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01),
+        )
+
+        # Forward tracking: prev frame -> current frame
+        next_pts, status_fwd, errors_fwd = cv2.calcOpticalFlowPyrLK(
             self._prev_gray,
             gray,
             prev_pts,
             None,
-            # Larger window/pyramid improves robustness when the athlete moves quickly
-            # (at the cost of a bit more CPU; we track only up to 33 points).
-            winSize=(41, 41),
-            maxLevel=5,
-            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 35, 0.01),
+            **lk_params,
         )
 
-        if next_pts is None or status is None:
+        if next_pts is None or status_fwd is None:
             self.stats.flow_failures += 1
+            logger.debug("Optical flow: forward tracking failed, skipping refinement")
             self._prev_gray = gray
             self._prev_landmarks = current
             return current
 
+        # BIDIRECTIONAL VALIDATION: Track back from current to prev frame
+        # This catches drift and ensures the optical flow is reliable
+        # Based on OpenCV's official lk_track.py sample
+        back_pts, status_bwd, _ = cv2.calcOpticalFlowPyrLK(
+            gray,
+            self._prev_gray,
+            next_pts,
+            None,
+            **lk_params,
+        )
+
+        if back_pts is None or status_bwd is None:
+            self.stats.flow_failures += 1
+            logger.debug("Optical flow: backward validation failed, skipping refinement")
+            self._prev_gray = gray
+            self._prev_landmarks = current
+            return current
+
+        # Calculate forward-backward error for each point
+        # Only trust points where backward tracking returns close to original
+        fb_error = np.abs(prev_pts - back_pts).reshape(-1, 2).max(axis=1)
+        fb_error_threshold = 2.0  # Max 2 pixels forward-backward error
+
+        # Combined validity: forward tracking OK AND backward validation OK
+        status_fwd = status_fwd.reshape(-1)
+        status_bwd = status_bwd.reshape(-1)
+        valid_flow = (status_fwd == 1) & (status_bwd == 1) & (fb_error < fb_error_threshold)
+
         replace_threshold_px = self._replace_threshold_px(width, height)
-        max_err = float(self.max_flow_error)
         conf_thresh = float(self.confidence_threshold)
 
-        status = status.reshape(-1)
-        if errors is None:
-            errors = np.zeros((len(status),), dtype=np.float32)
-        errors = np.asarray(errors, dtype=np.float32).reshape(-1)
+        # Track how many flow predictions we trust vs reject
+        trusted_flows = 0
+        rejected_flows = 0
 
         for j, idx in enumerate(indices):
-            if int(status[j]) != 1:
+            # Skip if bidirectional validation failed
+            if not valid_flow[j]:
+                rejected_flows += 1
                 continue
-            err = float(errors[j]) if j < errors.shape[0] else 0.0
-            if np.isfinite(err) and err > max_err:
-                continue
+
+            trusted_flows += 1
 
             pred_px = float(next_pts[j, 0, 0])
             pred_py = float(next_pts[j, 0, 1])
@@ -286,29 +364,45 @@ class OpticalFlowLandmarkRefiner:
             prev_z = float(self._prev_landmarks[idx][2])
             prev_c = float(self._prev_landmarks[idx][3])
 
+            # CONSERVATIVE REPLACEMENT LOGIC:
+            # Prefer MediaPipe's pose detection over optical flow predictions.
+            # Only replace when pose detection is clearly bad or missing.
             should_replace = False
+
             if pose_xy is None:
+                # No valid pose measurement at all - use flow prediction
                 should_replace = True
             elif gate_bbox is not None:
                 gx0, gy0, gx1, gy1 = gate_bbox
                 if not (gx0 <= float(pose_xy[0]) <= gx1 and gy0 <= float(pose_xy[1]) <= gy1):
-                    # If the current measurement is outside the athlete region, prefer
-                    # the flow-predicted point (prevents latching onto the background).
+                    # Pose is outside the expected athlete region - likely wrong
                     should_replace = True
-            elif float(pose_c) < conf_thresh:
+            elif float(pose_c) < 0.15:
+                # Very low confidence (< 15%) - pose detection failed
                 should_replace = True
-            else:
+            elif float(pose_c) < conf_thresh:
+                # Low-medium confidence - check if flow prediction is much better
                 dx = float(pose_xy[0]) - pred_px
                 dy = float(pose_xy[1]) - pred_py
                 dist = float(np.hypot(dx, dy))
-                if dist <= replace_threshold_px:
-                    should_replace = False
-                elif float(pose_c) >= 0.75:
-                    # Trust high-confidence pose measurements unless they are wildly
-                    # inconsistent with temporal continuity (common during occlusions).
-                    should_replace = dist > (replace_threshold_px * self._high_conf_replace_multiplier(idx))
+                # Only replace if pose is FAR from flow prediction (suggests pose snapped wrong)
+                # Use a larger threshold to avoid replacing good-enough poses
+                should_replace = dist > (replace_threshold_px * 2.5)
+            else:
+                # Good confidence - trust the pose detection
+                # Only replace if wildly inconsistent (suggests occlusion snap)
+                dx = float(pose_xy[0]) - pred_px
+                dy = float(pose_xy[1]) - pred_py
+                dist = float(np.hypot(dx, dy))
+                if float(pose_c) >= 0.85:
+                    # High confidence - almost never replace
+                    should_replace = dist > (replace_threshold_px * 4.0)
+                elif float(pose_c) >= 0.65:
+                    # Medium-high confidence - rarely replace
+                    should_replace = dist > (replace_threshold_px * 3.0)
                 else:
-                    should_replace = True
+                    # Medium confidence - sometimes replace if very far
+                    should_replace = dist > (replace_threshold_px * 2.0)
 
             if not should_replace:
                 continue
@@ -319,9 +413,22 @@ class OpticalFlowLandmarkRefiner:
             fallback_conf = max(conf_thresh + 0.05, min(0.85, max(float(pose_c), prev_c * 0.85)))
             current[idx] = (float(nx), float(ny), float(use_z), float(fallback_conf))
             self.stats.replacements += 1
+            logger.debug(
+                "Optical flow: replaced landmark %s (conf=%.2f) with flow prediction",
+                idx, pose_c,
+            )
 
+        # Log summary for this frame
+        if trusted_flows > 0 or rejected_flows > 0:
+            logger.debug(
+                "Optical flow: %d/%d points passed bidirectional validation, %d replacements",
+                trusted_flows, trusted_flows + rejected_flows, self.stats.replacements,
+            )
+
+        # CRITICAL: Always update state with the CURRENT frame's data
+        # This ensures we track frame-by-frame, not stuck on first frame
         self._prev_gray = gray
-        self._prev_landmarks = current
+        self._prev_landmarks = current  # Updated landmarks (with any replacements)
         return current
 
 

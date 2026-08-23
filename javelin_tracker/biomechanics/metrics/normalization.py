@@ -19,18 +19,12 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_JOINT_PAIRS, JAVELIN_KEY_JOINTS as DEFAULT_JAVELIN_KEY_JOINTS
+
 
 DEFAULT_TARGET_FPS = 30.0
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
-
-DEFAULT_JAVELIN_KEY_JOINTS: dict[str, tuple[int, int]] = {
-    "shoulders": (11, 12),
-    "elbows": (13, 14),
-    "wrists": (15, 16),
-    "hips": (23, 24),
-    "knees": (25, 26),
-}
-DEFAULT_ANKLES = (27, 28)
+DEFAULT_ANKLES = JAVELIN_JOINT_PAIRS["ankles"].indices
 
 
 def normalize_angles(angles_df: pd.DataFrame) -> pd.DataFrame:

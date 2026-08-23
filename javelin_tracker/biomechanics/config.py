@@ -22,29 +22,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
+from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_KEY_JOINTS, validate_pose_landmark_mapping
 from javelin_tracker.env import get_env
-
-try:  # Optional heavy dependency (pose estimation)
-    import mediapipe as mp  # type: ignore
-except ModuleNotFoundError:  # pragma: no cover
-    mp = None  # type: ignore[assignment]
-
-def _has_mediapipe_solutions() -> bool:
-    """Return True when `mediapipe.solutions` APIs are available.
-
-    Newer MediaPipe wheels (notably some cp312 macOS builds) ship only the Tasks
-    API (`mediapipe.tasks`) and do not include `mediapipe.solutions.*`.
-    """
-    if mp is None:
-        return False
-    try:
-        solutions = getattr(mp, "solutions", None)
-        return bool(solutions and getattr(solutions, "holistic", None))
-    except Exception:
-        return False
-
-
-HAS_MEDIAPIPE_SOLUTIONS = _has_mediapipe_solutions()
 
 try:  # Python 3.11+
     import tomllib  # type: ignore[attr-defined]
@@ -64,32 +43,8 @@ def _configure_logger() -> logging.Logger:
 BIOMECHANICS_LOGGER = _configure_logger()
 logger = BIOMECHANICS_LOGGER
 
-# MediaPipe landmark mapping for key joints used in angle/velocity calculations.
-#
-# MediaPipe is optional: for lightweight environments, fall back to the known
-# PoseLandmark indices used by the Holistic/Pose models so pure-numpy metrics
-# can still run and config can be imported without `mediapipe` installed.
-if HAS_MEDIAPIPE_SOLUTIONS:
-    POSE_LANDMARK = mp.solutions.holistic.PoseLandmark
-    JAVELIN_KEY_JOINTS: Dict[str, Tuple[int, int]] = {
-        "shoulders": (POSE_LANDMARK.LEFT_SHOULDER.value, POSE_LANDMARK.RIGHT_SHOULDER.value),
-        "elbows": (POSE_LANDMARK.LEFT_ELBOW.value, POSE_LANDMARK.RIGHT_ELBOW.value),
-        "wrists": (POSE_LANDMARK.LEFT_WRIST.value, POSE_LANDMARK.RIGHT_WRIST.value),
-        "hips": (POSE_LANDMARK.LEFT_HIP.value, POSE_LANDMARK.RIGHT_HIP.value),
-        "knees": (POSE_LANDMARK.LEFT_KNEE.value, POSE_LANDMARK.RIGHT_KNEE.value),
-    }
-else:  # pragma: no cover - only when mediapipe unavailable
-    POSE_LANDMARK = None
-    # https://developers.google.com/mediapipe/solutions/vision/pose_landmarker
-    # LEFT_SHOULDER=11, RIGHT_SHOULDER=12, LEFT_ELBOW=13, RIGHT_ELBOW=14, LEFT_WRIST=15, RIGHT_WRIST=16,
-    # LEFT_HIP=23, RIGHT_HIP=24, LEFT_KNEE=25, RIGHT_KNEE=26
-    JAVELIN_KEY_JOINTS = {
-        "shoulders": (11, 12),
-        "elbows": (13, 14),
-        "wrists": (15, 16),
-        "hips": (23, 24),
-        "knees": (25, 26),
-    }
+# Landmark indices are defined centrally in `pose_landmarks.py`.
+# Import-time validation there ensures mappings stay consistent with MediaPipe.
 
 
 def _get_env_float(key: str, default: float) -> float:
@@ -383,38 +338,12 @@ def validate_config_values() -> None:
 
 
 def validate_mediapipe_indices() -> None:
-    """Verify JAVELIN_KEY_JOINTS matches current MediaPipe Holistic indices."""
-    if mp is None or not HAS_MEDIAPIPE_SOLUTIONS:  # pragma: no cover - optional dependency
-        warnings.warn(
-            "mediapipe solutions are unavailable; cannot validate landmark indices against the model.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        logger.warning("mediapipe solutions unavailable; skipping validate_mediapipe_indices().")
-        return
-    pose_enum = mp.solutions.holistic.PoseLandmark
-    expected = {
-        "shoulders": (pose_enum.LEFT_SHOULDER.value, pose_enum.RIGHT_SHOULDER.value),
-        "elbows": (pose_enum.LEFT_ELBOW.value, pose_enum.RIGHT_ELBOW.value),
-        "wrists": (pose_enum.LEFT_WRIST.value, pose_enum.RIGHT_WRIST.value),
-        "hips": (pose_enum.LEFT_HIP.value, pose_enum.RIGHT_HIP.value),
-        "knees": (pose_enum.LEFT_KNEE.value, pose_enum.RIGHT_KNEE.value),
-    }
-    for key, expected_pair in expected.items():
-        configured = JAVELIN_KEY_JOINTS.get(key)
-        if configured != expected_pair:
-            warnings.warn(
-                f"{key} indices differ from MediaPipe Holistic ({configured} != {expected_pair}). "
-                "Update JAVELIN_KEY_JOINTS to match the current model.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            logger.warning(
-                "%s indices mismatch MediaPipe Holistic (configured=%s, expected=%s)",
-                key,
-                configured,
-                expected_pair,
-            )
+    """Validate the project's landmark mapping against MediaPipe (when available)."""
+    try:
+        validate_pose_landmark_mapping(strict=False)
+    except Exception as exc:  # pragma: no cover - should only trigger on mapping drift
+        warnings.warn(str(exc), RuntimeWarning, stacklevel=2)
+        logger.warning("validate_mediapipe_indices: %s", exc)
 
 
 def print_config() -> None:

@@ -6,11 +6,14 @@ movements such as the release phase.
 
 from __future__ import annotations
 
+import math
 from typing import Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.signal import savgol_filter
+
+from javelin_tracker.biomechanics.pose_landmarks import POSE_LANDMARKS
 
 
 def _ensure_valid_window(window_length: int, polyorder: int, min_len: int) -> int:
@@ -42,12 +45,19 @@ def fill_low_confidence_landmarks(
     confidence: np.ndarray,
     *,
     confidence_threshold: float = 0.5,
+    max_gap_frames: int | None = None,
 ) -> np.ndarray:
     """Fill low-confidence landmark coordinates via temporal interpolation.
 
     This improves limb tracking stability when a joint temporarily drops out
     (often returning (0,0,0) with confidence ~0). Only coordinates are modified;
     callers should preserve original confidence values.
+
+    When `max_gap_frames` is set, only gaps of at most that many consecutive
+    low-confidence frames are interpolated; longer gaps (long occlusions, the
+    athlete leaving frame, scene cuts) are left as NaN so downstream smoothing
+    holds position rather than drawing a synthetic glide between unrelated
+    poses.
     """
     if landmarks_array.ndim != 3 or landmarks_array.shape[1:] != (33, 3):
         raise ValueError("landmarks_array must have shape (n_frames, 33, 3).")
@@ -66,10 +76,24 @@ def fill_low_confidence_landmarks(
     x = np.arange(n_frames, dtype=float)
     thresh = float(confidence_threshold)
 
+    gap_limit = None if max_gap_frames is None else max(0, int(max_gap_frames))
+
     for joint_idx in range(33):
         good = np.isfinite(conf[:, joint_idx]) & (conf[:, joint_idx] >= thresh)
         if not np.any(good):
             continue
+
+        long_gap = np.zeros(n_frames, dtype=bool)
+        if gap_limit is not None:
+            run_start = None
+            for i in range(n_frames + 1):
+                if i < n_frames and not good[i]:
+                    if run_start is None:
+                        run_start = i
+                elif run_start is not None:
+                    if (i - run_start) > gap_limit:
+                        long_gap[run_start:i] = True
+                    run_start = None
 
         for axis in range(3):
             series = out[:, joint_idx, axis].astype(float, copy=True)
@@ -81,6 +105,7 @@ def fill_low_confidence_landmarks(
                 out[:, joint_idx, axis] = float(series[valid][0])
             else:
                 out[:, joint_idx, axis] = np.interp(x, x[valid], series[valid])
+            out[long_gap, joint_idx, axis] = np.nan
 
     return out
 
@@ -118,14 +143,14 @@ def bone_length_outlier_mask(
         raise ValueError("confidence must be shape (n_frames,) or (n_frames, 33).")
 
     default_bones = (
-        (11, 13),
-        (13, 15),
-        (12, 14),
-        (14, 16),
-        (23, 25),
-        (25, 27),
-        (24, 26),
-        (26, 28),
+        (POSE_LANDMARKS["left_shoulder"], POSE_LANDMARKS["left_elbow"]),
+        (POSE_LANDMARKS["left_elbow"], POSE_LANDMARKS["left_wrist"]),
+        (POSE_LANDMARKS["right_shoulder"], POSE_LANDMARKS["right_elbow"]),
+        (POSE_LANDMARKS["right_elbow"], POSE_LANDMARKS["right_wrist"]),
+        (POSE_LANDMARKS["left_hip"], POSE_LANDMARKS["left_knee"]),
+        (POSE_LANDMARKS["left_knee"], POSE_LANDMARKS["left_ankle"]),
+        (POSE_LANDMARKS["right_hip"], POSE_LANDMARKS["right_knee"]),
+        (POSE_LANDMARKS["right_knee"], POSE_LANDMARKS["right_ankle"]),
     )
     bone_pairs = list(bones) if bones is not None else list(default_bones)
 
@@ -241,6 +266,8 @@ def kalman_smooth_landmarks(
     process_noise: float = 1e-4,
     measurement_noise: float = 5e-4,
     mahalanobis_threshold: float = 25.0,
+    reject_streak_limit: int = 3,
+    missing_velocity_damping: float = 0.8,
 ) -> np.ndarray:
     """Kalman-smooth landmark trajectories with confidence-aware gating.
 
@@ -248,6 +275,15 @@ def kalman_smooth_landmarks(
     jumps via a Mahalanobis-distance gate. This is effective for occlusion
     cases (e.g., arm behind head) where pose models can latch onto the wrong
     pixels.
+
+    The gate must not be allowed to reject indefinitely: legitimate fast motion
+    (a throw delivery) or a scene change produces sustained "implausible" jumps,
+    and a constant-velocity filter that keeps free-running on its prediction
+    sails off the frame. After `reject_streak_limit` consecutive rejections of
+    confident measurements, the filter re-locks by resetting its state to the
+    current measurement. While no measurement is accepted, velocity is damped
+    by `missing_velocity_damping` per frame so predictions hold near the last
+    known position instead of extrapolating away.
     """
     if landmarks_array.ndim != 3 or landmarks_array.shape[1:] != (33, 3):
         raise ValueError("landmarks_array must have shape (n_frames, 33, 3).")
@@ -292,6 +328,8 @@ def kalman_smooth_landmarks(
 
     out = np.full_like(landmarks_array, np.nan, dtype=float)
     coords = landmarks_array.astype(float, copy=False)
+    streak_limit = max(1, int(reject_streak_limit))
+    vel_damp = float(np.clip(missing_velocity_damping, 0.0, 1.0))
 
     for joint_idx in range(33):
         z_all = coords[:, joint_idx, :]
@@ -303,6 +341,7 @@ def kalman_smooth_landmarks(
         x = np.zeros((6,), dtype=float)
         x[:3] = z_all[first]
         P = np.eye(6, dtype=float) * 1.0
+        reject_streak = 0
 
         for t in range(n_frames):
             x = A @ x
@@ -311,6 +350,7 @@ def kalman_smooth_landmarks(
             z = z_all[t]
             c = float(c_all[t]) if np.isfinite(c_all[t]) else 0.0
             if not np.all(np.isfinite(z)):
+                x[3:] *= vel_damp
                 out[t, joint_idx, :] = x[:3]
                 continue
 
@@ -333,6 +373,21 @@ def kalman_smooth_landmarks(
                 K = P @ H.T @ np.linalg.inv(S)
                 x = x + K @ y
                 P = (I6 - (K @ H)) @ P
+                reject_streak = 0
+            elif c >= thresh:
+                reject_streak += 1
+                if reject_streak >= streak_limit:
+                    # Sustained rejection of confident measurements means the
+                    # world moved (fast delivery, camera cut), not the model:
+                    # re-lock instead of extrapolating into the background.
+                    x[:3] = z
+                    x[3:] = 0.0
+                    P = np.eye(6, dtype=float) * 1.0
+                    reject_streak = 0
+                else:
+                    x[3:] *= vel_damp
+            else:
+                x[3:] *= vel_damp
 
             out[t, joint_idx, :] = x[:3]
 
@@ -418,3 +473,246 @@ def plot_trajectory_overlay(
     ax.legend()
     ax.grid(True, alpha=0.3)
     return fig
+
+
+def _one_euro_alpha(*, cutoff_hz: float, dt_s: float) -> float:
+    cutoff = float(cutoff_hz)
+    dt = float(dt_s)
+    if not np.isfinite(cutoff) or cutoff <= 0 or not np.isfinite(dt) or dt <= 0:
+        return 0.0
+    tau = 1.0 / (2.0 * math.pi * cutoff)
+    return 1.0 / (1.0 + tau / dt)
+
+
+def _one_euro_step(
+    *,
+    x: np.ndarray,
+    x_prev: np.ndarray,
+    dx_prev: np.ndarray,
+    dt_s: float,
+    min_cutoff_hz: float,
+    beta: float,
+    d_cutoff_hz: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    dt = float(dt_s)
+    alpha_d = _one_euro_alpha(cutoff_hz=float(d_cutoff_hz), dt_s=dt)
+    dx = (x - x_prev) / dt
+    dx_hat = alpha_d * dx + (1.0 - alpha_d) * dx_prev
+    speed = float(np.linalg.norm(dx_hat))
+    cutoff = float(min_cutoff_hz) + float(beta) * speed
+    alpha = _one_euro_alpha(cutoff_hz=cutoff, dt_s=dt)
+    x_hat = alpha * x + (1.0 - alpha) * x_prev
+    return x_hat, dx_hat
+
+
+def one_euro_smooth_landmarks(
+    landmarks_array: np.ndarray,
+    confidence: np.ndarray,
+    *,
+    fps: float,
+    min_cutoff_hz: float = 1.3,
+    beta: float = 0.45,
+    d_cutoff_hz: float = 1.0,
+    confidence_floor: float = 0.05,
+    min_cutoff_low_conf_ratio: float = 0.35,
+) -> np.ndarray:
+    """Smooth landmark trajectories with a confidence-aware One Euro filter.
+
+    Why One Euro:
+      - Strong smoothing when motion is slow (reduces jitter).
+      - Automatically relaxes smoothing during fast motion (reduces lag during release).
+      - Works for both real-time rendering and offline processing.
+
+    Confidence adaptation:
+      - Lower confidence => lower cutoff + weaker speed adaptation, i.e. stronger smoothing.
+      - Extremely low confidence (< confidence_floor) => "hold" last filtered value.
+
+    Args:
+        landmarks_array: (n_frames, 33, 3) xyz coordinates.
+        confidence: (n_frames, 33) or (n_frames,) confidences in [0..1].
+        fps: Video fps used for dt.
+        min_cutoff_hz: Base cutoff frequency (Hz). Lower = smoother.
+        beta: Speed coefficient. Higher = less lag on fast motion.
+        d_cutoff_hz: Cutoff for derivative smoothing (Hz).
+        confidence_floor: Below this, treat measurement as missing (hold).
+        min_cutoff_low_conf_ratio: Multiplier applied to min_cutoff_hz when conf=0.
+
+    Returns:
+        Smoothed landmark array with the same shape.
+    """
+    if landmarks_array.ndim != 3 or landmarks_array.shape[1:] != (33, 3):
+        raise ValueError("landmarks_array must have shape (n_frames, 33, 3).")
+
+    n_frames = int(landmarks_array.shape[0])
+    if n_frames == 0:
+        return landmarks_array
+
+    conf = np.asarray(confidence, dtype=float)
+    if conf.ndim == 1:
+        conf = np.broadcast_to(conf[:, None], (n_frames, 33))
+    if conf.shape != (n_frames, 33):
+        raise ValueError("confidence must be shape (n_frames,) or (n_frames, 33).")
+
+    fps_val = float(fps or 0.0)
+    if not np.isfinite(fps_val) or fps_val <= 0:
+        fps_val = 30.0
+    dt = 1.0 / fps_val
+
+    base_cutoff = float(min_cutoff_hz)
+    beta_base = float(beta)
+    d_cut = float(d_cutoff_hz)
+    conf_floor = float(confidence_floor)
+    low_ratio = float(min_cutoff_low_conf_ratio)
+    low_ratio = float(np.clip(low_ratio, 0.05, 1.0))
+    conf_floor = float(np.clip(conf_floor, 0.0, 1.0))
+
+    out = landmarks_array.astype(float, copy=True)
+    coords = landmarks_array.astype(float, copy=False)
+
+    for j in range(33):
+        # Initialize from the first finite sample for this joint.
+        first = None
+        for t in range(n_frames):
+            if np.isfinite(coords[t, j, :]).all():
+                first = int(t)
+                break
+        if first is None:
+            continue
+
+        x_prev = coords[first, j, :].astype(float, copy=True)
+        dx_prev = np.zeros((3,), dtype=float)
+
+        for t in range(first + 1, n_frames):
+            x = coords[t, j, :]
+            if not np.isfinite(x).all():
+                out[t, j, :] = x_prev
+                continue
+
+            c = float(conf[t, j]) if np.isfinite(conf[t, j]) else 0.0
+            c = float(np.clip(c, 0.0, 1.0))
+            if c < conf_floor:
+                out[t, j, :] = x_prev
+                continue
+
+            # Low confidence => smaller cutoff (stronger smoothing).
+            min_cut = base_cutoff * (low_ratio + (1.0 - low_ratio) * c)
+            # Low confidence => reduce speed adaptation to avoid "chasing" noise.
+            beta_eff = beta_base * c
+
+            x_hat, dx_hat = _one_euro_step(
+                x=x.astype(float, copy=False),
+                x_prev=x_prev,
+                dx_prev=dx_prev,
+                dt_s=dt,
+                min_cutoff_hz=min_cut,
+                beta=beta_eff,
+                d_cutoff_hz=d_cut,
+            )
+            out[t, j, :] = x_hat
+            x_prev = x_hat
+            dx_prev = dx_hat
+
+        # Fill frames before `first` (if any) with the initialized value.
+        if first > 0:
+            out[:first, j, :] = out[first, j, :]
+
+    return out
+
+
+def smoothing_quality_report(
+    raw_coords: np.ndarray,
+    smoothed_coords: np.ndarray,
+    confidence: np.ndarray,
+    *,
+    fps: float,
+    joints: Optional[Sequence[tuple[str, int]]] = None,
+    confidence_threshold: float = 0.5,
+) -> dict[str, object]:
+    """Compute lightweight, deterministic smoothing QC metrics.
+
+    Metrics are intended for debugging + regression checks:
+      - Stationary-jitter reduction (std of small displacements).
+      - Peak-speed timing drift (proxy for lag).
+    """
+    if raw_coords.ndim != 3 or raw_coords.shape[1:] != (33, 3):
+        raise ValueError("raw_coords must have shape (n_frames, 33, 3).")
+    if smoothed_coords.ndim != 3 or smoothed_coords.shape[1:] != (33, 3):
+        raise ValueError("smoothed_coords must have shape (n_frames, 33, 3).")
+    if raw_coords.shape[0] != smoothed_coords.shape[0]:
+        raise ValueError("raw_coords and smoothed_coords must have same n_frames.")
+
+    n_frames = int(raw_coords.shape[0])
+    if n_frames < 3:
+        return {"per_joint": {}, "aggregate": {"n_frames": n_frames}}
+
+    conf = np.asarray(confidence, dtype=float)
+    if conf.ndim == 1:
+        conf = np.broadcast_to(conf[:, None], (n_frames, 33))
+    if conf.shape != (n_frames, 33):
+        raise ValueError("confidence must be shape (n_frames,) or (n_frames, 33).")
+
+    fps_val = float(fps or 0.0)
+    if not np.isfinite(fps_val) or fps_val <= 0:
+        fps_val = 30.0
+    dt = 1.0 / fps_val
+
+    joint_list = list(joints) if joints is not None else [(name, int(idx)) for name, idx in POSE_LANDMARKS.items()]
+    use = [(name, int(idx)) for name, idx in joint_list if 0 <= int(idx) < 33]
+
+    per_joint: dict[str, object] = {}
+    jitter_ratios: list[float] = []
+    peak_lags: list[int] = []
+
+    thr = float(confidence_threshold)
+    for name, idx in use:
+        r = raw_coords[:, idx, :].astype(float, copy=False)
+        s = smoothed_coords[:, idx, :].astype(float, copy=False)
+        c = conf[:, idx].astype(float, copy=False)
+        valid = np.isfinite(r).all(axis=1) & np.isfinite(s).all(axis=1) & np.isfinite(c) & (c >= thr)
+        if int(np.sum(valid)) < 8:
+            continue
+
+        r_v = r[valid]
+        s_v = s[valid]
+
+        dr = np.linalg.norm(np.diff(r_v, axis=0), axis=1)
+        ds = np.linalg.norm(np.diff(s_v, axis=0), axis=1)
+        if dr.size < 3 or ds.size < 3:
+            continue
+
+        # Stationary region heuristic: smallest 25% of displacements.
+        d_thr = float(np.quantile(dr, 0.25))
+        keep = dr <= d_thr
+        if int(np.sum(keep)) < 3:
+            keep = np.ones_like(dr, dtype=bool)
+
+        jitter_raw = float(np.std(dr[keep]))
+        jitter_smooth = float(np.std(ds[keep]))
+        ratio = jitter_smooth / jitter_raw if jitter_raw > 0 else 0.0
+
+        speed_raw = dr / dt
+        speed_smooth = ds / dt
+        peak_raw = int(np.argmax(speed_raw))
+        peak_s = int(np.argmax(speed_smooth))
+        lag = int(peak_s - peak_raw)
+
+        per_joint[name] = {
+            "index": int(idx),
+            "stationary_disp_std_raw": jitter_raw,
+            "stationary_disp_std_smoothed": jitter_smooth,
+            "stationary_jitter_ratio": ratio,
+            "peak_speed_lag_frames": lag,
+        }
+
+        if np.isfinite(ratio):
+            jitter_ratios.append(float(ratio))
+        peak_lags.append(int(lag))
+
+    aggregate: dict[str, object] = {"n_frames": n_frames}
+    if jitter_ratios:
+        aggregate["median_stationary_jitter_ratio"] = float(np.median(jitter_ratios))
+    if peak_lags:
+        aggregate["peak_speed_lag_frames_median"] = int(np.median(peak_lags))
+        aggregate["peak_speed_lag_frames_max_abs"] = int(np.max(np.abs(peak_lags)))
+
+    return {"per_joint": per_joint, "aggregate": aggregate}

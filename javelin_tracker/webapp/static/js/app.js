@@ -589,12 +589,34 @@ async function initBiomechanicsLab() {
   const dateInput = document.getElementById('biomechLabDate');
   const bestInput = document.getElementById('biomechLabBest');
   const selectedFileLabel = document.getElementById('biomechSelectedFile');
+  const manualModeCheckbox = document.getElementById('biomechManualMode');
   const sessionLink = document.getElementById('biomechSessionLink');
   const resultsPanel = document.getElementById('biomechResultsPanel');
   const viewerRoot = document.getElementById('biomechanicsViewerRoot');
   const progressPanel = document.getElementById('biomechLabProgress');
   const progressFill = document.getElementById('biomechLabProgressFill');
   const progressStatus = document.getElementById('biomechLabStatus');
+  const manualPanel = document.getElementById('manualMarkerPanel');
+  const manualVideo = document.getElementById('manualMarkerVideo');
+  const manualCanvas = document.getElementById('manualMarkerCanvas');
+  const manualSelect = document.getElementById('manualMarkerSelect');
+  const manualSaveFrameBtn = document.getElementById('manualMarkerSaveFrame');
+  const manualClearBtn = document.getElementById('manualMarkerClear');
+  const manualSubmitBtn = document.getElementById('manualMarkerSubmit');
+  const manualStatus = document.getElementById('manualMarkerStatus');
+  const manualJointOrder = [
+    'waist',
+    'left_shoulder',
+    'right_shoulder',
+    'left_elbow',
+    'right_elbow',
+    'left_wrist',
+    'right_wrist',
+    'left_knee',
+    'right_knee',
+    'left_ankle',
+    'right_ankle',
+  ];
 
   if (!dropzone || !fileInput || !analyzeButton || !resetButton || !athleteInput || !dateInput || !selectedFileLabel) {
     return;
@@ -610,7 +632,12 @@ async function initBiomechanicsLab() {
   let selectedFile = null;
   let busy = false;
   let currentSessionId = null;
+  let currentJobId = null;
   let progressTimer = null;
+  let progressPollToken = 0;
+  let manualFrames = [];
+  let manualLandmarks = Array.from({ length: manualJointOrder.length }, () => null);
+  let manualFpsGuess = 30;
 
   function clearProgressTimer() {
     if (progressTimer) {
@@ -667,14 +694,19 @@ async function initBiomechanicsLab() {
 
   function resetUi() {
     clearProgressTimer();
+    progressPollToken += 1;
     busy = false;
     selectedFile = null;
     currentSessionId = null;
+    currentJobId = null;
+    manualFrames = [];
+    manualLandmarks = Array.from({ length: 33 }, () => null);
     setSelectedFile(null);
     fileInput.value = '';
     hideProgress();
     if (sessionLink) sessionLink.innerHTML = '';
     if (resultsPanel) resultsPanel.style.display = 'none';
+    if (manualPanel) manualPanel.style.display = 'none';
     if (viewerRoot) {
       viewerRoot.dataset.sessionId = '';
       viewerRoot.dataset.athleteName = '';
@@ -726,11 +758,16 @@ async function initBiomechanicsLab() {
 
   function startProgressPolling(sessionId) {
     clearProgressTimer();
+    const token = (progressPollToken += 1);
 
     const tick = async () => {
+      if (token !== progressPollToken) return;
       try {
         const response = await fetch(`/api/sessions/${sessionId}/biomechanics/progress`);
         const data = await response.json();
+        if (token !== progressPollToken || String(currentSessionId || '') !== String(sessionId || '')) {
+          return;
+        }
         if (!response.ok) {
           return;
         }
@@ -745,7 +782,9 @@ async function initBiomechanicsLab() {
             ? 'Complete.'
             : status === 'error'
               ? 'Failed.'
-              : `Processing… ${pct.toFixed(0)}%`;
+              : status === 'manual_pending'
+                ? 'Awaiting manual markers…'
+                : `Processing… ${pct.toFixed(0)}%`;
         setProgress(label, status === 'complete' ? 100 : mapped);
 
         if (status === 'complete') {
@@ -790,11 +829,12 @@ async function initBiomechanicsLab() {
     }
 
     const athleteName = (athleteInput.value || '').trim() || 'unassigned';
+    const manualMode = Boolean(manualModeCheckbox?.checked);
 
     busy = true;
     updateControls();
     clearProgressTimer();
-    setProgress('Creating session…', 5);
+    setProgress(manualMode ? 'Creating session (manual)…' : 'Creating session…', 5);
 
     try {
       sessionLink && (sessionLink.textContent = 'Creating session…');
@@ -835,28 +875,44 @@ async function initBiomechanicsLab() {
 
       const formData = new FormData();
       formData.append('file', selectedFile);
+      if (manualMode) {
+        formData.append('mode', 'manual');
+      }
 
-      await uploadWithProgress(`/api/sessions/${sessionId}/upload-video`, formData, (ratio) => {
+      const uploadResp = await uploadWithProgress(`/api/sessions/${sessionId}/upload-video`, formData, (ratio) => {
         const pct = 15 + ratio * 20;
         setProgress('Uploading video…', pct);
       });
+      currentJobId = uploadResp?.video_id || currentJobId;
 
-      showToast('Video uploaded. Biomechanics processing started.', 'success');
-      sessionLink &&
-        (sessionLink.innerHTML = `Processing… <a href="/sessions/${sessionId}">Open session details</a>`);
-      setProgress('Processing video…', 35);
-
-      if (resultsPanel) resultsPanel.style.display = 'block';
-      if (viewerRoot) {
-        viewerRoot.dataset.sessionId = sessionId;
-        viewerRoot.dataset.athleteName = athleteName;
-        if (window.BiomechanicsViewer && typeof window.BiomechanicsViewer.mount === 'function') {
-          window.BiomechanicsViewer.mount(viewerRoot, { sessionId, athleteName });
+      if (manualMode) {
+        showToast('Video uploaded. Add manual markers to start analysis.', 'info');
+        sessionLink &&
+          (sessionLink.innerHTML = `Awaiting markers… <a href="/sessions/${sessionId}">Open session details</a>`);
+        setProgress('Awaiting manual markers…', 40);
+        if (manualPanel) {
+          manualPanel.style.display = 'block';
+          setupManualMarkerUi(sessionId, athleteName);
         }
-      }
+        if (resultsPanel) resultsPanel.style.display = 'block';
+      } else {
+        showToast('Video uploaded. Biomechanics processing started.', 'success');
+        sessionLink &&
+          (sessionLink.innerHTML = `Processing… <a href="/sessions/${sessionId}">Open session details</a>`);
+        setProgress('Processing video…', 35);
 
-      resultsPanel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      startProgressPolling(sessionId);
+        if (resultsPanel) resultsPanel.style.display = 'block';
+        if (viewerRoot) {
+          viewerRoot.dataset.sessionId = sessionId;
+          viewerRoot.dataset.athleteName = athleteName;
+          if (window.BiomechanicsViewer && typeof window.BiomechanicsViewer.mount === 'function') {
+            window.BiomechanicsViewer.mount(viewerRoot, { sessionId, athleteName });
+          }
+        }
+
+        resultsPanel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        startProgressPolling(sessionId);
+      }
     } catch (error) {
       console.error(error);
       showToast(error.message || 'Unable to start biomechanics analysis.', 'error');
@@ -928,6 +984,142 @@ async function initBiomechanicsLab() {
 
   hideProgress();
   updateControls();
+
+  function resizeCanvasToVideo() {
+    if (!manualVideo || !manualCanvas) return;
+    manualCanvas.width = manualVideo.clientWidth || manualVideo.videoWidth || 640;
+    manualCanvas.height = manualVideo.clientHeight || manualVideo.videoHeight || 360;
+  }
+
+  function drawManualMarkers() {
+    if (!manualCanvas || !manualVideo) return;
+    const ctx = manualCanvas.getContext('2d');
+    ctx.clearRect(0, 0, manualCanvas.width, manualCanvas.height);
+    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(0, 0, manualCanvas.width, manualCanvas.height);
+    manualLandmarks.forEach((pt, idx) => {
+      if (!pt) return;
+      const x = pt.x * manualCanvas.width;
+      const y = pt.y * manualCanvas.height;
+      ctx.beginPath();
+      ctx.fillStyle = '#00c2ff';
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0a2540';
+      ctx.font = '10px sans-serif';
+      const label = manualJointOrder[idx] || idx;
+      ctx.fillText(String(label), x + 6, y - 2);
+    });
+  }
+
+  function setupManualMarkerUi(sessionId, athleteName) {
+    currentSessionId = sessionId;
+    manualFrames = [];
+    manualLandmarks = Array.from({ length: 33 }, () => null);
+    if (!manualPanel || !manualVideo || !manualCanvas) return;
+
+    manualPanel.style.display = 'block';
+    manualStatus && (manualStatus.textContent = 'Pause on a frame and click to place markers.');
+    manualVideo.src = `/api/sessions/${sessionId}/biomechanics/video`;
+    manualVideo.addEventListener('loadedmetadata', () => {
+      resizeCanvasToVideo();
+      manualFpsGuess = 30;
+      drawManualMarkers();
+    });
+    manualVideo.addEventListener('resize', () => {
+      resizeCanvasToVideo();
+      drawManualMarkers();
+    });
+
+    window.addEventListener('resize', () => {
+      resizeCanvasToVideo();
+      drawManualMarkers();
+    });
+
+    if (manualSelect && manualSelect.options.length === 0) {
+      manualJointOrder.forEach((name, idx) => {
+        const opt = document.createElement('option');
+        opt.value = String(idx);
+        const pretty = name.replace('_', ' ');
+        opt.textContent = `${pretty}`;
+        manualSelect.appendChild(opt);
+      });
+    }
+
+    manualVideo.onclick = (event) => {
+      if (!manualSelect) return;
+      const rect = manualVideo.getBoundingClientRect();
+      const x = (event.clientX - rect.left) / rect.width;
+      const y = (event.clientY - rect.top) / rect.height;
+      const idx = Number(manualSelect.value || 0);
+      manualLandmarks[idx] = { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), z: 0, c: 1 };
+      drawManualMarkers();
+      event.preventDefault();
+      event.stopPropagation();
+    };
+
+    if (manualClearBtn) manualClearBtn.onclick = () => {
+      manualLandmarks = Array.from({ length: manualJointOrder.length }, () => null);
+      drawManualMarkers();
+    };
+
+    if (manualSaveFrameBtn) manualSaveFrameBtn.onclick = () => {
+      const t = manualVideo?.currentTime || 0;
+      const frameIdx = Math.round(t * manualFpsGuess);
+      const framePayload = {
+        frame_idx: frameIdx,
+        timestamp_ms: t * 1000,
+        landmarks: manualLandmarks.map((pt) => (pt ? [pt.x, pt.y, pt.z || 0, pt.c || 1] : [0, 0, 0, 0])),
+      };
+      manualFrames.push(framePayload);
+      manualStatus && (manualStatus.textContent = `Saved frame ${frameIdx}. Total saved: ${manualFrames.length}.`);
+    };
+
+    if (manualSubmitBtn) manualSubmitBtn.onclick = async () => {
+      if (!manualFrames.length) {
+        showToast('Save at least one frame of markers first.', 'error');
+        return;
+      }
+      manualStatus && (manualStatus.textContent = 'Uploading manual markers…');
+      try {
+        const payload = {
+          frames: manualFrames,
+          manual_joint_order: manualJointOrder,
+          video_metadata: {
+            width: manualVideo.videoWidth || manualCanvas.width,
+            height: manualVideo.videoHeight || manualCanvas.height,
+            fps: manualFpsGuess || 30,
+          },
+        };
+        const resp = await fetch(`/api/sessions/${sessionId}/biomechanics/manual-landmarks`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!resp.ok) {
+          throw new Error(data?.error || 'Failed to submit markers');
+        }
+        currentJobId = data?.job_id;
+        showToast('Manual markers saved. Running analysis…', 'success');
+        setProgress('Processing manual markers…', 55);
+        startProgressPolling(sessionId);
+        if (viewerRoot) {
+          viewerRoot.dataset.sessionId = sessionId;
+          viewerRoot.dataset.athleteName = athleteName;
+          if (window.BiomechanicsViewer && typeof window.BiomechanicsViewer.mount === 'function') {
+            window.BiomechanicsViewer.mount(viewerRoot, { sessionId, athleteName });
+          }
+        }
+        resultsPanel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (err) {
+        console.error(err);
+        showToast(err.message || 'Failed to submit manual markers.', 'error');
+        manualStatus && (manualStatus.textContent = err.message || 'Failed to submit.');
+      }
+    };
+  }
 }
 
 async function initWeightRoom() {

@@ -29,6 +29,8 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 
+from javelin_tracker.biomechanics.pose_landmarks import SKELETON_EDGES_IDX
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEBUG_ROOT = REPO_ROOT / "debug_assets"
@@ -36,20 +38,7 @@ VIDEOS_DIR = DEBUG_ROOT / "videos"
 META_DIR = DEBUG_ROOT / "metadata"
 RUNS_DIR = DEBUG_ROOT / "runs"
 
-POSE_EDGES: list[tuple[int, int]] = [
-    (11, 12),
-    (11, 13),
-    (13, 15),
-    (12, 14),
-    (14, 16),
-    (23, 24),
-    (11, 23),
-    (12, 24),
-    (23, 25),
-    (25, 27),
-    (24, 26),
-    (26, 28),
-]
+POSE_EDGES: list[tuple[int, int]] = [tuple(pair) for pair in SKELETON_EDGES_IDX]
 
 
 def _now_iso() -> str:
@@ -589,4 +578,3 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -6,11 +6,10 @@
     <div class="sidebar__brand">
       <span class="brand-dot"></span>
       <div>
-        <p class="eyebrow muted">Throws Control</p>
-        <p class="brand-name">Coach Command</p>
+        <p class="eyebrow muted">KinemathX</p>
+        <p class="brand-name">KinemathX</p>
       </div>
     </div>
-    <div class="sidebar__greeting">Hi {{ g.user.name if g.user else 'Coach' }} · {{ g.user.role|replace('_',' ') if g.user else '' }}</div>
     <nav class="sidebar__nav">
       <a href="{{ url_for('dashboard') }}" class="sidebar__link {% if page_slug == 'dashboard' %}is-active{% endif %}" aria-current="{% if page_slug == 'dashboard' %}page{% endif %}">
         <span class="nav-icon" aria-hidden="true"></span>

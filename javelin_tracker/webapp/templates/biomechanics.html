@@ -6,6 +6,13 @@
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js" crossorigin="anonymous"></script>
+  <style>
+    .manual-marker-grid { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+    .manual-video-wrap { position: relative; max-width: 720px; width: 100%; }
+    .manual-video { width: 100%; height: auto; border-radius: 6px; background: #0a0a0a; }
+    .manual-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+    .manual-controls { display: flex; flex-direction: column; gap: 8px; min-width: 220px; }
+  </style>
 {% endblock %}
 
 {% block content %}
@@ -54,6 +61,10 @@
         <button type="button" class="btn btn-primary" id="biomechAnalyzeButton" disabled>Analyze</button>
         <button type="button" class="btn btn-ghost" id="biomechResetButton" disabled>Reset</button>
         <span class="muted small" id="biomechSessionLink"></span>
+        <label class="muted small inline-label" style="margin-left: 12px;">
+          <input type="checkbox" id="biomechManualMode" />
+          Manual markers (skip auto tracking)
+        </label>
       </div>
 
       <div id="biomechLabProgress" class="biomech-lab-progress" style="display: none;">
@@ -73,6 +84,28 @@
       <p class="muted small">Progress and results appear here once the upload starts.</p>
     </div>
   </header>
+
+  <div id="manualMarkerPanel" class="subpanel" style="display: none;">
+    <p class="section-label">Manual markers</p>
+    <p class="muted small">Mark required joints only: waist, shoulders, elbows, wrists, knees, ankles. Click a joint name, then click on the frame to place it.</p>
+    <div class="manual-marker-grid">
+      <div class="manual-video-wrap">
+        <video id="manualMarkerVideo" class="manual-video" controls crossorigin="anonymous"></video>
+        <canvas id="manualMarkerCanvas" class="manual-canvas"></canvas>
+      </div>
+      <div class="manual-controls">
+        <label class="input-label">
+          Joint
+          <select id="manualMarkerSelect" class="input"></select>
+        </label>
+        <button type="button" class="btn btn-soft" id="manualMarkerSaveFrame">Save frame markers</button>
+        <button type="button" class="btn btn-ghost" id="manualMarkerClear">Clear current frame</button>
+        <button type="button" class="btn btn-primary" id="manualMarkerSubmit">Run analysis with manual markers</button>
+        <p class="muted small" id="manualMarkerStatus"></p>
+        <p class="muted small">Tip: pause the video at the release frame, place markers, save, then move to other key frames if needed.</p>
+      </div>
+    </div>
+  </div>
 
   <div id="biomechanicsViewerRoot" data-session-id="" data-athlete-name=""></div>
   <noscript>

@@ -30,13 +30,7 @@ except Exception:  # pragma: no cover - exercised when optional deps missing
 try:  # Prefer project-wide joint mapping when available.
     from javelin_tracker.biomechanics.config import JAVELIN_KEY_JOINTS as _JAVELIN_KEY_JOINTS
 except Exception:  # pragma: no cover - exercised when optional deps missing
-    _JAVELIN_KEY_JOINTS = {
-        "shoulders": (11, 12),
-        "elbows": (13, 14),
-        "wrists": (15, 16),
-        "hips": (23, 24),
-        "knees": (25, 26),
-    }
+    from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_KEY_JOINTS as _JAVELIN_KEY_JOINTS
 
 JAVELIN_KEY_JOINTS = _JAVELIN_KEY_JOINTS
 

@@ -1,7 +1,16 @@
 {
+    "claudeCode.environmentVariables": [
+  { "name": "SSL_CERT_FILE", "value": "/path/to/your-proxy-ca.pem" },
+  { "name": "NODE_EXTRA_CA_CERTS", "value": "/path/to/your-proxy-ca.pem" }
+    ],
     "python.testing.pytestArgs": [
         "javelin_tracker"
     ],
     "python.testing.unittestEnabled": false,
-    "python.testing.pytestEnabled": true
+    "python.testing.pytestEnabled": true,
+    "custom-ui-style.electron": {
+        "transparent": true,
+        "frame": false,
+        "opacity": 0.9,
+    }
 }

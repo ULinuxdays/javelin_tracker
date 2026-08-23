@@ -19,19 +19,11 @@ import numpy as np
 
 from javelin_tracker.biomechanics.metrics.angles import compute_joint_angle
 from javelin_tracker.biomechanics.metrics.kinematics import compute_velocity
+from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_JOINT_PAIRS, JAVELIN_KEY_JOINTS as DEFAULT_JAVELIN_KEY_JOINTS
 
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
-
-# MediaPipe pose indices used when mediapipe isn't available.
-DEFAULT_JAVELIN_KEY_JOINTS: dict[str, tuple[int, int]] = {
-    "shoulders": (11, 12),
-    "elbows": (13, 14),
-    "wrists": (15, 16),
-    "hips": (23, 24),
-    "knees": (25, 26),
-}
-DEFAULT_ANKLES = (27, 28)
+DEFAULT_ANKLES = JAVELIN_JOINT_PAIRS["ankles"].indices
 
 
 @dataclass(frozen=True)

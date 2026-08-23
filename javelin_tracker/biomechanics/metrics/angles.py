@@ -9,18 +9,11 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
+from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_JOINT_PAIRS, JAVELIN_KEY_JOINTS as DEFAULT_JAVELIN_KEY_JOINTS
+
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
-
-DEFAULT_JAVELIN_KEY_JOINTS: dict[str, tuple[int, int]] = {
-    "shoulders": (11, 12),
-    "elbows": (13, 14),
-    "wrists": (15, 16),
-    "hips": (23, 24),
-    "knees": (25, 26),
-}
-
-DEFAULT_ANKLES = (27, 28)
+DEFAULT_ANKLES = JAVELIN_JOINT_PAIRS["ankles"].indices
 
 
 def _coerce_point(point: Any) -> tuple[np.ndarray, Optional[float]]:
@@ -268,4 +261,3 @@ def compute_trajectory_angles(landmarks_trajectory: Any, fps: float) -> pd.DataF
 
 
 __all__ = ["compute_joint_angle", "compute_frame_angles", "compute_trajectory_angles"]
-

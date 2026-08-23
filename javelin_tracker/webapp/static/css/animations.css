@@ -1,0 +1,62 @@
+/*
+  Reusable load + scroll-in animation API.
+
+  Single element:
+  <h2 data-animate="in" data-animate-delay="120" data-animate-duration="500">...</h2>
+
+  Group stagger (direct children):
+  <div data-animate-group data-animate-delay="40" data-animate-once="true">
+    <article>...</article>
+    <article>...</article>
+  </div>
+*/
+
+:root {
+  --animate-distance: 14px;
+  --animate-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-animate="in"] {
+  --animate-delay: 0ms;
+  --animate-duration: 650ms;
+  --animate-distance-local: var(--animate-distance);
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  will-change: opacity, transform;
+}
+
+.has-animate-js [data-animate="in"] {
+  opacity: 0;
+  transform: translate3d(0, var(--animate-distance-local), 0);
+}
+
+.has-animate-js [data-animate="in"].is-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  animation-name: animate-in-up;
+  animation-duration: var(--animate-duration);
+  animation-delay: var(--animate-delay);
+  animation-timing-function: var(--animate-ease);
+  animation-fill-mode: both;
+}
+
+@keyframes animate-in-up {
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--animate-distance-local), 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-animate="in"],
+  .has-animate-js [data-animate="in"],
+  .has-animate-js [data-animate="in"].is-visible {
+    opacity: 1 !important;
+    transform: none !important;
+    animation: none !important;
+  }
+}

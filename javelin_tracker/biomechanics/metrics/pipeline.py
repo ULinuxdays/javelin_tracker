@@ -31,6 +31,11 @@ from .angles import compute_trajectory_angles
 from .kinematics import compute_joint_velocities, compute_velocity_profiles_dataframe
 from .normalization import normalize_athlete_metrics
 from .throw_metrics import compute_throw_metrics
+from javelin_tracker.biomechanics.utils.coordinates import (
+    LANDMARK_SPACE_FRAME_NORM,
+    LANDMARK_SPACE_FRAME_PX,
+    normalize_landmark_space,
+)
 
 
 DEFAULT_CONFIDENCE_THRESHOLD = 0.5
@@ -329,46 +334,57 @@ def _analysis_window_from_phases(
 def _maybe_convert_frames_to_pixels(
     frames: Sequence[object],
     video_metadata: Mapping[str, object],
-) -> list[object]:
-    """Convert normalized landmark coordinates to pixel coordinates when possible.
+    landmark_space: str | None = None,
+) -> tuple[list[object], str]:
+    """Convert landmarks into canonical full-frame pixels when needed.
 
-    Pose pipelines typically emit normalized coords (x,y in [0..1], z in width
-    units). Downstream metrics (especially velocities/COM displacement) are more
-    consistent across camera angles and resolutions when computed in pixel space.
+    Pose pipelines typically emit normalized full-frame coords (x,y in [0..1],
+    z in width units). Downstream metrics (especially velocities/COM displacement)
+    are more consistent across camera angles and resolutions when computed in
+    full-frame pixel space.
     """
     width = video_metadata.get("width")
     height = video_metadata.get("height")
     if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
-        return list(frames)
+        return list(frames), normalize_landmark_space(landmark_space) or LANDMARK_SPACE_FRAME_NORM
     width_int = int(width)
     height_int = int(height)
     if width_int <= 0 or height_int <= 0:
-        return list(frames)
+        return list(frames), normalize_landmark_space(landmark_space) or LANDMARK_SPACE_FRAME_NORM
 
-    # Heuristic: if coords look normalized (mostly <=2), convert to pixels.
-    max_xy = 0.0
-    checked = 0
-    for frame in frames[: min(30, len(frames))]:
-        if not isinstance(frame, Mapping):
-            continue
-        landmarks = frame.get("landmarks")
-        if not isinstance(landmarks, Sequence) or len(landmarks) != 33:
-            continue
-        for p in landmarks:
-            try:
-                x = float(p[0])
-                y = float(p[1])
-            except Exception:
+    declared_space = normalize_landmark_space(landmark_space)
+    if declared_space == LANDMARK_SPACE_FRAME_PX:
+        return list(frames), LANDMARK_SPACE_FRAME_PX
+    if declared_space not in {None, LANDMARK_SPACE_FRAME_NORM}:
+        # Unknown/unsupported: fall back to heuristic behavior for safety.
+        declared_space = None
+
+    if declared_space is None:
+        # Heuristic: if coords look normalized (mostly <=2), convert to pixels.
+        max_xy = 0.0
+        checked = 0
+        for frame in frames[: min(30, len(frames))]:
+            if not isinstance(frame, Mapping):
                 continue
-            if math.isfinite(x):
-                max_xy = max(max_xy, abs(x))
-            if math.isfinite(y):
-                max_xy = max(max_xy, abs(y))
-        checked += 1
-        if checked >= 6:
-            break
-    if not math.isfinite(max_xy) or max_xy > 2.0:
-        return list(frames)
+            landmarks = frame.get("landmarks")
+            if not isinstance(landmarks, Sequence) or len(landmarks) != 33:
+                continue
+            for p in landmarks:
+                try:
+                    x = float(p[0])
+                    y = float(p[1])
+                except Exception:
+                    continue
+                if math.isfinite(x):
+                    max_xy = max(max_xy, abs(x))
+                if math.isfinite(y):
+                    max_xy = max(max_xy, abs(y))
+            checked += 1
+            if checked >= 6:
+                break
+        if not math.isfinite(max_xy) or max_xy > 2.0:
+            # Treat as pixels; don't convert.
+            return list(frames), LANDMARK_SPACE_FRAME_PX
 
     converted: list[object] = []
     for frame in frames:
@@ -390,7 +406,7 @@ def _maybe_convert_frames_to_pixels(
                 x, y, z, c = 0.0, 0.0, 0.0, 0.0
             new_landmarks.append((x, y, z, c))
         converted.append({**dict(frame), "landmarks": new_landmarks})
-    return converted
+    return converted, LANDMARK_SPACE_FRAME_PX
 
 
 def _pose_quality_summary(
@@ -504,7 +520,12 @@ class MetricsPipeline:
         if not isinstance(frames, Sequence):
             frames = []
         video_meta = payload.get("video_metadata", {}) or {}
-        frames_metrics = _maybe_convert_frames_to_pixels(frames, video_meta) if frames else []
+        if frames:
+            frames_metrics, metrics_landmark_space = _maybe_convert_frames_to_pixels(
+                frames, video_meta, payload.get("landmark_space")
+            )
+        else:
+            frames_metrics, metrics_landmark_space = [], normalize_landmark_space(payload.get("landmark_space")) or LANDMARK_SPACE_FRAME_NORM
 
         coords, conf, timestamps_ms, valid_frames = _extract_pose_arrays(
             frames_metrics,
@@ -659,6 +680,15 @@ class MetricsPipeline:
             "video_id": payload.get("video_id"),
             "source_pose_path": str(source_path) if source_path else None,
             "generated_at": _now_iso(),
+            "coordinate_conventions": {
+                "pose_landmark_space": normalize_landmark_space(payload.get("landmark_space")) or None,
+                "metrics_landmark_space": metrics_landmark_space,
+                "canonical_space": LANDMARK_SPACE_FRAME_PX,
+                "notes": [
+                    "Biomechanics metrics are computed in full-frame pixel space when video width/height are available.",
+                    "Downstream UI overlays should map full-frame pixels into the display canvas using object-fit aware scaling (contain/cover).",
+                ],
+            },
             "video_metadata": payload.get("video_metadata", {}),
             "pose_summary": pose_summary,
             "phase_boundaries": phase_boundaries,

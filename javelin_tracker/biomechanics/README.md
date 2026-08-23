@@ -4,6 +4,7 @@ This package contains the motion-analysis stack for javelin throws: pose detecti
 
 ## Submodules
 - `config.py`: Centralized thresholds, storage paths, phase timings, outlier limits; supports env + TOML/JSON overrides; `BIOMECHANICS_LOGGER`.
+- `pose_landmarks.py`: Canonical MediaPipe Pose landmark mapping (name ↔ index) + skeleton edges; used across backend + web overlay.
 - `pose_estimation/pose_detector.py`: MediaPipe Holistic wrapper returning 33 pose landmarks, hand data, confidences; thread-safe; context-managed.
 - `utils/video.py`: OpenCV helpers for validation, metadata, and frame extraction (generator-friendly).
 - `metrics/`, `comparison/`, `database/`, `feedback/`: Stubs for metrics computation, session comparisons, persistence, and coaching cues.
@@ -85,6 +86,7 @@ This project includes two optional stabilizers:
 - **ROI tracking / zoom-in** (default ON): crops around the athlete each frame to increase effective resolution.
 - **Kinovea-style optical flow refinement** (default ON): uses OpenCV optical flow to keep landmarks continuous when the pose estimate jumps.
 - **AI athlete segmentation**: uses PoseLandmarker segmentation masks to down-weight landmarks that fall outside the athlete silhouette (helps prevent tracking the javelin/background). Note: on Python 3.12 + MediaPipe Tasks, segmentation is disabled by default to avoid a known hard-crash in some builds; you can force-enable via `THROWS_TRACKER_POSE_SEGMENTATION=true`.
+- **Trajectory smoothing** (default ON): applies a confidence-aware **One Euro filter** after occlusion gating so joints look attached without adding obvious lag during the release. See `docs/smoothing_strategy.md`.
 
 Tuning knobs:
 ```bash
@@ -140,6 +142,11 @@ export THROWS_TRACKER_POSE_MIN_TRACKING_CONFIDENCE=0.4
 
 # For Holistic backend only (0..2). Higher = more accurate (slower).
 export THROWS_TRACKER_POSE_HOLISTIC_MODEL_COMPLEXITY=2
+
+# Trajectory smoother selection/tuning (default: one_euro)
+export THROWS_TRACKER_POSE_SMOOTHER=one_euro        # or savgol / none
+export THROWS_TRACKER_POSE_ONE_EURO_MIN_CUTOFF_HZ=1.3
+export THROWS_TRACKER_POSE_ONE_EURO_BETA=0.45
 ```
 
 ### "Slow motion" tracking (timestamp scaling)
@@ -169,6 +176,24 @@ This project reduces camera-dependence by:
 Limitations:
 - Monocular 3D (single camera) is still an estimate; extreme camera angles and heavy occlusions can reduce accuracy.
 - For best results, film with a stable camera and keep the athlete large in frame (side or quarter-side views work well).
+
+## Landmark presence gating (reliability)
+
+To prevent crashes and “nonsense anchors” when pose detection fails on a frame, the pipeline applies a **precondition gate** before anchors/metrics are computed:
+
+- **Expected shape**: landmarks must be a list of length 33.
+- **Numeric sanity**: x/y/z/conf must be finite (no NaN/Inf).
+- **Pose presence**: at least one landmark confidence must be > `0.01` (`pose_present=true`).
+
+Fail-soft behavior:
+- Frames that fail the gate are marked `pose_present=false` and their landmarks are sanitized to `(0,0,0,0)` so the JSON stays browser-safe.
+- The web UI overlay uses `pose_present` / `landmarks_sane` to avoid drawing anchors on invalid frames and applies a per-joint missing-data policy (skip/hold/interpolate/fade) for visualization; see `docs/missing_data_handling_policy.md`.
+
+Untrackable policy:
+- If pose is missing for too many **consecutive** frames, processing fails with a clear error (shown in the UI).
+- Configure the tolerance with:
+  - `THROWS_TRACKER_POSE_MAX_CONSECUTIVE_MISSING_FRAMES` (int), or
+  - `THROWS_TRACKER_POSE_MAX_CONSECUTIVE_MISSING_SECONDS` (float; default ≈2s)
 
 ## Adding New Metrics
 - Place computation helpers in `metrics/` (e.g., joint angle time series, release velocity).

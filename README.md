@@ -72,7 +72,7 @@ python -m javelin_tracker seed --source demo/demo_sessions.json --force
 
 - Web app: open `/biomechanics` for drag & drop analysis, or open a session detail and click “View Biomechanics”.
 - Install pose deps: `pip install -r requirements.txt` (includes `opencv-python` + `mediapipe`).
-- Dev run (hot reload) on port 5001: `THROWS_TRACKER_POSE_TIME_SCALE=0.25 FLASK_DEBUG=1 PORT=5001 .venv/bin/python -m javelin_tracker.webapp`
+- Dev run (hot reload) on port 5001: `PORT=5001 FLASK_DEBUG=1 ./scripts/dev_webapp.sh`
 - Tracking quality knobs: `THROWS_TRACKER_POSE_LANDMARKER_MODEL_VARIANT=heavy|full|lite`, `THROWS_TRACKER_POSE_TIME_SCALE`, `THROWS_TRACKER_POSE_ASSUMED_FPS`.
 
 ### Debugging tracking issues (repro harness)
@@ -80,6 +80,9 @@ python -m javelin_tracker seed --source demo/demo_sessions.json --force
 For deterministic reproduction of “anchor points don’t attach to joints” and other tracking bugs, use:
 - `debug_assets/README.md`
 - `scripts/biomech_repro.py` (`register`, `validate`, `run`)
+- `scripts/pose_probe_single_frame.py` (single-frame pose inference probe; writes to `debug_outputs/`)
+- `docs/biomechanics_web_ui_path.md` (maps the exact upload→pose→overlay code path)
+- `docs/debug_env.md` + `scripts/debug_env.py` (freeze/verify dependency versions)
 
 ## Web app deployment (coaches/programs)
 

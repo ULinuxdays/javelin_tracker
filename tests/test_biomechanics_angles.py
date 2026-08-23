@@ -11,6 +11,7 @@ from javelin_tracker.biomechanics.metrics.angles import (
     compute_joint_angle,
     compute_trajectory_angles,
 )
+from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_KEY_JOINTS, POSE_LANDMARKS
 
 
 def test_compute_joint_angle_handles_2d_and_3d() -> None:
@@ -32,27 +33,17 @@ class _DummyConfig:
     JAVELIN_KEY_JOINTS: dict[str, tuple[int, int]] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "JAVELIN_KEY_JOINTS",
-            {
-                "shoulders": (11, 12),
-                "elbows": (13, 14),
-                "wrists": (15, 16),
-                "hips": (23, 24),
-                "knees": (25, 26),
-            },
-        )
+        object.__setattr__(self, "JAVELIN_KEY_JOINTS", dict(JAVELIN_KEY_JOINTS))
 
 
 def test_compute_frame_angles_outputs_expected_keys() -> None:
     landmarks = np.zeros((33, 4), dtype=float)
     landmarks[:, 3] = 1.0
 
-    LS, RS = 11, 12
-    RE, RW = 14, 16
-    LH, RH = 23, 24
-    RK, RA = 26, 28
+    LS, RS = POSE_LANDMARKS["left_shoulder"], POSE_LANDMARKS["right_shoulder"]
+    RE, RW = POSE_LANDMARKS["right_elbow"], POSE_LANDMARKS["right_wrist"]
+    LH, RH = POSE_LANDMARKS["left_hip"], POSE_LANDMARKS["right_hip"]
+    RK, RA = POSE_LANDMARKS["right_knee"], POSE_LANDMARKS["right_ankle"]
 
     # Right elbow 90 degrees: RS -> RE -> RW.
     landmarks[RS, :3] = (0.0, 0.0, 0.0)
@@ -84,9 +75,9 @@ def test_compute_trajectory_angles_returns_dataframe() -> None:
     landmarks1 = np.zeros((33, 4), dtype=float)
     landmarks1[:, 3] = 1.0
 
-    RS, RE, RW = 12, 14, 16
-    RH, RK, RA = 24, 26, 28
-    LH, LS = 23, 11
+    RS, RE, RW = POSE_LANDMARKS["right_shoulder"], POSE_LANDMARKS["right_elbow"], POSE_LANDMARKS["right_wrist"]
+    RH, RK, RA = POSE_LANDMARKS["right_hip"], POSE_LANDMARKS["right_knee"], POSE_LANDMARKS["right_ankle"]
+    LH, LS = POSE_LANDMARKS["left_hip"], POSE_LANDMARKS["left_shoulder"]
 
     for lm in (landmarks0, landmarks1):
         lm[RS, :3] = (0.0, 0.0, 0.0)

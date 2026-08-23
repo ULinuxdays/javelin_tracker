@@ -1,12 +1,17 @@
 """Pose estimation utilities for javelin analysis.
 
-This project supports two MediaPipe backends:
+This project supports three MediaPipe backends:
+- **Simple** (recommended): Uses mediapipe.solutions.pose with frame-by-frame
+  processing and One Euro smoothing. Most reliable for tracking.
 - **Solutions** API (legacy): `mediapipe.solutions.holistic.Holistic`
 - **Tasks** API (newer wheels): `mediapipe.tasks.python.vision.PoseLandmarker`
 
 Some recent MediaPipe wheels (notably certain cp312 macOS builds) ship only the
 Tasks API and do not include `mediapipe.solutions.*`. The detector selects the
 best available backend at runtime.
+
+Set POSE_BACKEND=simple to use the simple frame-by-frame tracker (recommended
+when VIDEO mode tracking is unreliable).
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ import mediapipe as mp
 import numpy as np
 
 from javelin_tracker.biomechanics import BIOMECHANICS_LOGGER
+from javelin_tracker.biomechanics.pose_landmarks import JAVELIN_KEY_JOINTS, POSE_LANDMARKS
 from javelin_tracker.env import get_env
 
 
@@ -51,22 +57,28 @@ class PoseDetector:
         self._pose_landmark = None
         self._holistic = None
         self._landmarker = None
+        self._simple_tracker = None  # SimplePoseTracker instance
         self._landmarker_running_mode = "IMAGE"
+        self._last_video_ts: int = -1  # Track last timestamp sent to MediaPipe VIDEO mode
         self._prev_pose_center: tuple[float, float] | None = None
 
         backend_pref = (get_env("POSE_BACKEND") or "").strip().lower()
-        if backend_pref in {"holistic", "solutions"}:
+        if backend_pref in {"simple", "simple_tracker", "frame_by_frame"}:
+            # Simple frame-by-frame tracker with One Euro smoothing
+            self._init_simple_tracker()
+        elif backend_pref in {"holistic", "solutions"}:
             if not self._has_solutions_backend():
                 raise RuntimeError("Requested PoseDetector backend 'holistic' but mediapipe.solutions is unavailable.")
             self._init_holistic()
         elif backend_pref in {"pose_landmarker", "landmarker", "tasks"}:
             self._init_pose_landmarker()
         else:
-            # Default: prefer Tasks PoseLandmarker (more robust temporal tracking + ROI support).
-            if self._has_tasks_backend():
+            # Default: Try simple tracker first (most reliable), then Tasks, then Solutions
+            if self._has_solutions_backend():
+                self._init_simple_tracker()
+                logger.info("Using simple frame-by-frame tracker (most reliable for video)")
+            elif self._has_tasks_backend():
                 self._init_pose_landmarker()
-            elif self._has_solutions_backend():
-                self._init_holistic()
             else:
                 raise RuntimeError(
                     "No MediaPipe pose backend available. Install `mediapipe` (Tasks preferred) and `opencv-python`."
@@ -446,7 +458,17 @@ class PoseDetector:
         if mode in {"all", "full"}:
             indices = list(range(min(33, len(landmarks))))
         else:
-            indices = [0, 11, 12, 13, 14, 23, 24, 25, 26]
+            indices = [
+                POSE_LANDMARKS["nose"],
+                POSE_LANDMARKS["left_shoulder"],
+                POSE_LANDMARKS["right_shoulder"],
+                POSE_LANDMARKS["left_elbow"],
+                POSE_LANDMARKS["right_elbow"],
+                POSE_LANDMARKS["left_hip"],
+                POSE_LANDMARKS["right_hip"],
+                POSE_LANDMARKS["left_knee"],
+                POSE_LANDMARKS["right_knee"],
+            ]
 
         xs: list[float] = []
         ys: list[float] = []
@@ -586,6 +608,49 @@ class PoseDetector:
         self._landmarker = self._create_pose_landmarker()
         logger.info("PoseDetector initialized with MediaPipe Tasks PoseLandmarker.")
 
+    def _init_simple_tracker(self) -> None:
+        """Initialize the simple frame-by-frame tracker.
+
+        This is the most reliable backend for video tracking. It processes
+        each frame independently and applies One Euro smoothing.
+
+        Parameters are tuned based on elite javelin throw analysis:
+        - model_complexity=1: Good balance of accuracy and availability
+        - min_detection_confidence=0.4: Catch fast arm movements
+        - smooth_min_cutoff=1.8: Responsive during fast phases
+        - smooth_beta=0.7: More responsive to velocity changes
+        """
+        from javelin_tracker.biomechanics.pose_estimation.simple_tracker import SimplePoseTracker
+
+        self._backend = "simple"
+        # Try highest-accuracy model first, fall back if model file not available.
+        # complexity 2 = heavy (most accurate); 1 = full; 0 = lite (fastest).
+        init_error = None
+        for complexity in (2, 1, 0):
+            try:
+                self._simple_tracker = SimplePoseTracker(
+                    model_complexity=complexity,
+                    min_detection_confidence=0.35,  # Low threshold: catch fast arm movements
+                    min_tracking_confidence=0.35,
+                    smooth=True,
+                    smooth_min_cutoff=1.0,  # Lower cutoff = more jitter reduction at rest
+                    smooth_beta=0.7,        # High beta = responsive during fast throw phases
+                )
+                logger.info(
+                    "PoseDetector initialized with Simple tracker (complexity=%d).", complexity
+                )
+                init_error = None
+                break
+            except Exception as e:  # noqa: BLE001
+                init_error = e
+                logger.warning(
+                    "Failed to init simple tracker with complexity=%d: %s. Trying lower.", complexity, e
+                )
+        if init_error is not None:
+            raise RuntimeError(
+                "Could not initialise SimplePoseTracker at any complexity level."
+            ) from init_error
+
     @staticmethod
     def _remap_landmarks_from_roi(
         landmarks: List[LandmarkTuple],
@@ -628,7 +693,17 @@ class PoseDetector:
         else:
             # Default: use stable torso/upper-limb points to avoid ROI drift onto
             # the javelin/background when distal landmarks snap incorrectly.
-            indices = [0, 11, 12, 13, 14, 23, 24, 25, 26]
+            indices = [
+                POSE_LANDMARKS["nose"],
+                POSE_LANDMARKS["left_shoulder"],
+                POSE_LANDMARKS["right_shoulder"],
+                POSE_LANDMARKS["left_elbow"],
+                POSE_LANDMARKS["right_elbow"],
+                POSE_LANDMARKS["left_hip"],
+                POSE_LANDMARKS["right_hip"],
+                POSE_LANDMARKS["left_knee"],
+                POSE_LANDMARKS["right_knee"],
+            ]
         xs: list[float] = []
         ys: list[float] = []
         thresh = float(confidence_threshold)
@@ -878,6 +953,8 @@ class PoseDetector:
 
         full_h, full_w = int(frame.shape[0]), int(frame.shape[1])
         roi_used: tuple[int, int, int, int] | None = None
+        model_input_w = int(full_w)
+        model_input_h = int(full_h)
 
         with self._lock:
             frame_idx = self._frame_counter
@@ -885,7 +962,22 @@ class PoseDetector:
             timestamp = time.time()
             logger.debug("Processing frame %s (shape=%s)", frame_idx, getattr(frame, "shape", None))
 
-            if self._backend == "holistic":
+            if self._backend == "simple":
+                # Simple frame-by-frame tracker - processes each frame independently
+                pose_landmarks = self._simple_tracker.process_frame(frame, frame_idx)
+                avg_conf = sum(lm[3] for lm in pose_landmarks) / max(1, len(pose_landmarks))
+                person_bbox = self._bbox_from_landmarks(pose_landmarks, full_width=full_w, full_height=full_h)
+
+                return {
+                    "frame_idx": int(frame_idx),
+                    "timestamp": float(timestamp),
+                    "landmarks": pose_landmarks,
+                    "hands_data": {"left": [], "right": []},
+                    "pose_confidence_avg": float(avg_conf),
+                    "person_bbox": person_bbox,
+                    "backend": "simple",
+                }
+            elif self._backend == "holistic":
                 results = self._holistic.process(rgb_frame)  # type: ignore[union-attr]
             else:
                 # Optional ROI crop to increase effective resolution for the model.
@@ -895,6 +987,12 @@ class PoseDetector:
                     if 0 <= x0 < x1 <= full_w and 0 <= y0 < y1 <= full_h and (x1 - x0) > 2 and (y1 - y0) > 2:
                         roi_used = (int(x0), int(y0), int(x1), int(y1))
                         crop_rgb = rgb_frame[y0:y1, x0:x1]
+                        try:
+                            model_input_h = int(crop_rgb.shape[0])
+                            model_input_w = int(crop_rgb.shape[1])
+                        except Exception:
+                            model_input_h = int(full_h)
+                            model_input_w = int(full_w)
 
                 mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=crop_rgb)
 
@@ -903,6 +1001,11 @@ class PoseDetector:
                 if ts_ms is None:
                     ts_ms = frame_idx * 33
                 ts_ms_int = max(0, int(float(ts_ms)))
+                # Guarantee strict monotonicity: if the computed timestamp is not
+                # greater than the last one sent, bump it so MediaPipe accepts it.
+                if ts_ms_int <= self._last_video_ts:
+                    ts_ms_int = self._last_video_ts + 1
+                self._last_video_ts = ts_ms_int
 
                 if self._landmarker_running_mode == "VIDEO" and hasattr(self._landmarker, "detect_for_video"):
                     results = self._landmarker.detect_for_video(mp_image, ts_ms_int)  # type: ignore[union-attr]
@@ -915,6 +1018,8 @@ class PoseDetector:
                     logger.debug("ROI crop produced no pose; retrying on full frame.")
                     roi_used = None
                     self._roi = None
+                    model_input_h = int(full_h)
+                    model_input_w = int(full_w)
                     mp_image_full = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
                     if self._landmarker_running_mode == "VIDEO" and hasattr(self._landmarker, "detect_for_video"):
                         results = self._landmarker.detect_for_video(mp_image_full, ts_ms_int)  # type: ignore[union-attr]
@@ -1034,6 +1139,15 @@ class PoseDetector:
             pose_confidence_avg,
         )
 
+        geometry = {
+            "full_width": int(full_w),
+            "full_height": int(full_h),
+            "input_width": int(model_input_w),
+            "input_height": int(model_input_h),
+            "roi_used": roi_used,
+            "resize_mode": "roi_crop" if roi_used is not None else "full_frame",
+        }
+
         return {
             "frame_idx": frame_idx,
             "timestamp": timestamp,
@@ -1041,41 +1155,13 @@ class PoseDetector:
             "hands_data": {"left": left_hand, "right": right_hand},
             "pose_confidence_avg": pose_confidence_avg,
             "person_bbox": person_bbox,
+            "geometry": geometry,
         }
 
     def get_key_joints(self) -> Dict[str, Tuple[int, int]]:
         """Return indices for key joints used in kinematic analysis."""
-        if self._backend != "holistic" or self._pose_landmark is None:
-            # MediaPipe landmark indices used by both solutions/tasks pose models.
-            return {
-                "shoulders": (11, 12),
-                "elbows": (13, 14),
-                "wrists": (15, 16),
-                "hips": (23, 24),
-                "knees": (25, 26),
-            }
-        return {
-            "shoulders": (
-                self._pose_landmark.LEFT_SHOULDER.value,
-                self._pose_landmark.RIGHT_SHOULDER.value,
-            ),
-            "elbows": (
-                self._pose_landmark.LEFT_ELBOW.value,
-                self._pose_landmark.RIGHT_ELBOW.value,
-            ),
-            "wrists": (
-                self._pose_landmark.LEFT_WRIST.value,
-                self._pose_landmark.RIGHT_WRIST.value,
-            ),
-            "hips": (
-                self._pose_landmark.LEFT_HIP.value,
-                self._pose_landmark.RIGHT_HIP.value,
-            ),
-            "knees": (
-                self._pose_landmark.LEFT_KNEE.value,
-                self._pose_landmark.RIGHT_KNEE.value,
-            ),
-        }
+        # Indices are centralized in `pose_landmarks.py` to avoid drift.
+        return dict(JAVELIN_KEY_JOINTS)
 
     def _extract_pose_landmarks(self, results: object) -> List[LandmarkTuple]:
         if results is None or results.pose_landmarks is None:
@@ -1150,9 +1236,22 @@ class PoseDetector:
             d = float(np.linalg.norm(p - q))
             return d if np.isfinite(d) else None
 
+        ls = POSE_LANDMARKS["left_shoulder"]
+        rs = POSE_LANDMARKS["right_shoulder"]
+        lh = POSE_LANDMARKS["left_hip"]
+        rh = POSE_LANDMARKS["right_hip"]
+        le = POSE_LANDMARKS["left_elbow"]
+        re = POSE_LANDMARKS["right_elbow"]
+        lw = POSE_LANDMARKS["left_wrist"]
+        rw = POSE_LANDMARKS["right_wrist"]
+        lk = POSE_LANDMARKS["left_knee"]
+        rk = POSE_LANDMARKS["right_knee"]
+        la = POSE_LANDMARKS["left_ankle"]
+        ra = POSE_LANDMARKS["right_ankle"]
+
         # Use a torso scale so thresholds are relative to the detected athlete size.
-        shoulder_w = _dist(11, 12)
-        hip_w = _dist(23, 24)
+        shoulder_w = _dist(ls, rs)
+        hip_w = _dist(lh, rh)
         torso_scale = max([v for v in (shoulder_w, hip_w) if v is not None] or [0.0])
         if not np.isfinite(torso_scale) or float(torso_scale) <= 1e-6:
             return 0.0
@@ -1184,14 +1283,14 @@ class PoseDetector:
                 bad += 1
 
         # Arm + leg bones.
-        l_upper = _dist(11, 13)
-        l_fore = _dist(13, 15)
-        r_upper = _dist(12, 14)
-        r_fore = _dist(14, 16)
-        l_thigh = _dist(23, 25)
-        l_shin = _dist(25, 27)
-        r_thigh = _dist(24, 26)
-        r_shin = _dist(26, 28)
+        l_upper = _dist(ls, le)
+        l_fore = _dist(le, lw)
+        r_upper = _dist(rs, re)
+        r_fore = _dist(re, rw)
+        l_thigh = _dist(lh, lk)
+        l_shin = _dist(lk, la)
+        r_thigh = _dist(rh, rk)
+        r_shin = _dist(rk, ra)
 
         for length in (l_upper, l_fore, r_upper, r_fore, l_thigh, l_shin, r_thigh, r_shin):
             _check_length(length)

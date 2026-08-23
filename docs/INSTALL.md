@@ -35,6 +35,8 @@ pip install -r requirements.txt
 pip install -e ".[dev]"
 ```
 
+- Quick setup helper (macOS/Linux): `./scripts/bootstrap_dev_env.sh`
+
 - `requirements.txt` locks minimum versions for quick reproduction on research machines.
 - `.[dev]` pulls in Ruff, Pytest, Build, and Twine for linting, testing, and publishing.
 

@@ -1,5 +1,4 @@
 import importlib
-import os
 from pathlib import Path
 
 import numpy as np
@@ -152,6 +151,47 @@ def test_smooth_landmarks_and_trajectory():
     assert traj_smoothed.shape == traj.shape
 
 
+def test_one_euro_smooth_landmarks_reduces_jitter_and_is_confidence_aware():
+    from javelin_tracker.biomechanics.utils import one_euro_smooth_landmarks
+
+    n_frames = 90
+    coords = np.zeros((n_frames, 33, 3), dtype=float)
+
+    # Synthetic signal: mostly stationary with high-frequency jitter.
+    base = 0.5
+    jitter = np.array([0.05 if (i % 2 == 0) else -0.05 for i in range(n_frames)], dtype=float)
+    coords[:, 0, 0] = base + jitter
+
+    conf_hi = np.ones((n_frames, 33), dtype=float)
+    conf_lo = np.full((n_frames, 33), 0.2, dtype=float)
+
+    sm_hi = one_euro_smooth_landmarks(coords, conf_hi, fps=30.0, min_cutoff_hz=1.3, beta=0.45, d_cutoff_hz=1.0)
+    sm_lo = one_euro_smooth_landmarks(coords, conf_lo, fps=30.0, min_cutoff_hz=1.3, beta=0.45, d_cutoff_hz=1.0)
+
+    raw_std = float(np.std(np.diff(coords[:, 0, 0])))
+    hi_std = float(np.std(np.diff(sm_hi[:, 0, 0])))
+    lo_std = float(np.std(np.diff(sm_lo[:, 0, 0])))
+
+    assert hi_std < raw_std
+    assert lo_std <= hi_std
+
+
+def test_smoothing_quality_report_has_expected_keys():
+    from javelin_tracker.biomechanics.utils import smoothing_quality_report
+
+    n_frames = 20
+    raw = np.zeros((n_frames, 33, 3), dtype=float)
+    smooth = np.zeros((n_frames, 33, 3), dtype=float)
+    raw[:, 0, 0] = np.linspace(0.0, 1.0, n_frames)
+    smooth[:, 0, 0] = raw[:, 0, 0]
+    conf = np.ones((n_frames, 33), dtype=float)
+
+    report = smoothing_quality_report(raw, smooth, conf, fps=30.0, joints=[("test_joint", 0)], confidence_threshold=0.5)
+    assert "per_joint" in report
+    assert "aggregate" in report
+    assert "test_joint" in report["per_joint"]
+
+
 def test_fill_low_confidence_landmarks_interpolates():
     from javelin_tracker.biomechanics.utils.filtering import fill_low_confidence_landmarks
 
@@ -224,6 +264,84 @@ def test_kalman_smooth_landmarks_rejects_large_jump():
     assert smoothed.shape == coords.shape
     # Outlier should be strongly damped (gated).
     assert smoothed[10, 0, 0] < 2.0
+
+
+def test_kalman_smooth_landmarks_relocks_after_sustained_jump():
+    from javelin_tracker.biomechanics.utils.filtering import kalman_smooth_landmarks
+
+    n_frames = 30
+    coords = np.zeros((n_frames, 33, 3), dtype=float)
+    conf = np.ones((n_frames, 33), dtype=float)
+
+    # Joint 0 is steady, then permanently moves (fast delivery / scene change).
+    coords[:15, 0, 0] = 0.0
+    coords[15:, 0, 0] = 0.5
+
+    smoothed = kalman_smooth_landmarks(coords, conf, fps=30.0, confidence_threshold=0.5)
+    # The filter must re-lock onto the new position instead of free-running
+    # on its stale velocity; allow a few frames for the reject streak.
+    assert smoothed[22, 0, 0] == pytest.approx(0.5, abs=0.05)
+    assert smoothed[-1, 0, 0] == pytest.approx(0.5, abs=0.05)
+
+
+def test_fill_low_confidence_landmarks_skips_long_gaps():
+    from javelin_tracker.biomechanics.utils.filtering import fill_low_confidence_landmarks
+
+    n_frames = 20
+    coords = np.zeros((n_frames, 33, 3), dtype=float)
+    conf = np.ones((n_frames, 33), dtype=float)
+
+    # Joint 0: short 2-frame gap (should interpolate) and long 8-frame gap
+    # (should stay NaN so smoothing holds position instead of gliding).
+    coords[:, 0, 0] = np.linspace(0.0, 1.9, n_frames)
+    conf[3:5, 0] = 0.0
+    conf[8:16, 0] = 0.0
+
+    filled = fill_low_confidence_landmarks(
+        coords, conf, confidence_threshold=0.5, max_gap_frames=3
+    )
+    assert np.isfinite(filled[3, 0, 0]) and np.isfinite(filled[4, 0, 0])
+    assert not np.isfinite(filled[10, 0, 0])
+    # Good frames are untouched.
+    assert filled[0, 0, 0] == pytest.approx(coords[0, 0, 0])
+
+
+def test_bone_length_invariants_report_flags_large_deviation():
+    from javelin_tracker.biomechanics.pose_estimation import pipeline
+
+    frames = []
+    for i in range(12):
+        # Default: missing/low-confidence landmarks.
+        lms = [(0.0, 0.0, 0.0, 0.0) for _ in range(33)]
+        # Left upper arm segment: left_shoulder (11) -> left_elbow (13)
+        lms[11] = (0.2, 0.2, 0.0, 1.0)
+        if i < 6:
+            lms[13] = (0.3, 0.2, 0.0, 1.0)
+        else:
+            lms[13] = (0.5, 0.2, 0.0, 1.0)
+        frames.append(
+            {
+                "frame_idx": i,
+                "timestamp_ms": float(i) * 33.333,
+                "landmarks": lms,
+                "pose_present": True,
+                "valid": True,
+                "landmarks_sane": True,
+                "geometry": {"roi_used": None, "input_width": 1000, "input_height": 1000, "full_width": 1000, "full_height": 1000},
+            }
+        )
+
+    meta = {"fps": 30.0, "width": 1000, "height": 1000, "total_frames": 12}
+    report = pipeline._bone_length_invariants_report(
+        frames,
+        metadata=meta,
+        landmark_space="frame_norm_full",
+        min_confidence=0.35,
+        rel_dev_threshold=0.25,
+        min_flagged_frames=5,
+    )
+    segs = {s.get("name"): s for s in report.get("segments", []) if isinstance(s, dict)}
+    assert segs["upper_arm_left"]["flagged"] is True
 
 
 def test_pose_detector_thread_safety():

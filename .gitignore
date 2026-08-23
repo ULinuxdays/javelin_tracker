@@ -9,3 +9,8 @@ debug_assets/videos/*
 debug_assets/overlays_expected/*
 !debug_assets/overlays_expected/.gitkeep
 debug_assets/runs/
+
+# Local-only diagnostics outputs (pose probe, ad-hoc debug dumps)
+debug_outputs/*
+!debug_outputs/README.md
+!debug_outputs/.gitkeep
