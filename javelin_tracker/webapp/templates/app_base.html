@@ -1,83 +1,81 @@
 {% extends "base.html" %}
+{% from "_brand.html" import brand %}
+{% from "_icons.html" import icon %}
+{% from "_public_nav.html" import public_nav with context %}
+
+{% block title %}{{ page_title or (page_slug|replace('_', ' ')|title) }} | KinemathX{% endblock %}
+
+{% macro nav_link(endpoint, slug, label, symbol) %}
+<a href="{{ url_for(endpoint) }}" class="sidebar__link{% if page_slug == slug %} is-active{% endif %}" {% if page_slug == slug %}aria-current="page"{% endif %}>
+  {{ icon(symbol, 18) }}<span>{{ label }}</span>
+</a>
+{% endmacro %}
 
 {% block body %}
-<div class="app-shell">
+<a class="skip-link" href="#app-content">Skip to content</a>
+{% if not g.user %}{{ public_nav() }}{% endif %}
+<div class="app-shell{% if not g.user %} app-shell--public{% endif %}">
+  {% if g.user %}
   <aside class="sidebar">
-    <div class="sidebar__brand">
-      <span class="brand-dot"></span>
-      <div>
-        <p class="eyebrow muted">KinemathX</p>
-        <p class="brand-name">KinemathX</p>
+    <div class="sidebar__brand">{{ brand() }}</div>
+    <button class="btn btn-soft sidebar__toggle" id="workspaceMenuToggle" type="button" aria-controls="workspaceMenu" aria-expanded="false">
+      {{ icon('menu', 17) }} Menu
+    </button>
+    <div class="sidebar__menu" id="workspaceMenu">
+      <nav class="sidebar__nav" aria-label="Workspace">
+        <p class="sidebar__section">Workspace</p>
+        {{ nav_link('dashboard', 'dashboard', 'Dashboard', 'dashboard') }}
+        {% if g.user.role == 'player' %}
+        {{ nav_link('logs_page', 'player_logs', 'My training logs', 'logs') }}
+        {{ nav_link('player_performance', 'player_performance', 'Performance analysis', 'analytics') }}
+        {{ nav_link('coach_directory', 'coach_directory', 'Find a coach', 'athletes') }}
+        {% else %}
+        {{ nav_link('sessions_page', 'sessions', 'Sessions', 'session') }}
+        {{ nav_link('logs_page', 'logs', 'Logs', 'logs') }}
+        {{ nav_link('athletes_page', 'athletes', 'Athletes', 'athletes') }}
+        {{ nav_link('player_requests', 'player_requests', 'Player requests', 'athletes') }}
+        {{ nav_link('edit_coach_profile', 'coach_profile', 'My coach profile', 'athletes') }}
+        <p class="sidebar__section">Analysis</p>
+        {{ nav_link('analytics_page', 'analytics', 'Analytics', 'analytics') }}
+        {{ nav_link('biomechanics_page', 'biomechanics', 'Biomechanics', 'video') }}
+        {{ nav_link('training_page', 'throwai', 'Forecasts', 'forecast') }}
+        {{ nav_link('weight_room_page', 'weightroom', 'Weight room', 'weights') }}
+        {{ nav_link('reports_page', 'reports', 'Reports', 'report') }}
+        <p class="sidebar__section">Help</p>
+        {{ nav_link('quickstart_page', 'quickstart', 'Quick start', 'help') }}
+        {% endif %}
+        {{ nav_link('metrics_help', 'metrics_help', 'Training metrics', 'pulse') }}
+      </nav>
+      <div class="sidebar__actions">
+        <div class="sidebar__account">
+          <span class="sidebar__avatar" aria-hidden="true">{{ g.user.name[:1]|upper }}</span>
+          <span class="sidebar__name">{{ g.user.name }}</span>
+          <form method="post" action="{{ url_for('auth_logout') }}">
+            <button class="sidebar__logout" type="submit" aria-label="Sign out" title="Sign out">{{ icon('logout', 18) }}</button>
+          </form>
+        </div>
       </div>
     </div>
-    <nav class="sidebar__nav">
-      <a href="{{ url_for('dashboard') }}" class="sidebar__link {% if page_slug == 'dashboard' %}is-active{% endif %}" aria-current="{% if page_slug == 'dashboard' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Dashboard</span>
-      </a>
-      <a href="{{ url_for('quickstart_page') }}" class="sidebar__link {% if page_slug == 'quickstart' %}is-active{% endif %}" aria-current="{% if page_slug == 'quickstart' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Quick start</span>
-      </a>
-      <a href="{{ url_for('sessions_page') }}" class="sidebar__link {% if page_slug == 'sessions' %}is-active{% endif %}" aria-current="{% if page_slug == 'sessions' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Sessions</span>
-      </a>
-      <a href="{{ url_for('logs_page') }}" class="sidebar__link {% if page_slug == 'logs' %}is-active{% endif %}" aria-current="{% if page_slug == 'logs' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Logs</span>
-      </a>
-      <a href="{{ url_for('biomechanics_page') }}" class="sidebar__link {% if page_slug == 'biomechanics' %}is-active{% endif %}" aria-current="{% if page_slug == 'biomechanics' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Biomechanics</span>
-      </a>
-      <a href="{{ url_for('analytics_page') }}" class="sidebar__link {% if page_slug == 'analytics' %}is-active{% endif %}" aria-current="{% if page_slug == 'analytics' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Analytics</span>
-      </a>
-      <a href="{{ url_for('athletes_page') }}" class="sidebar__link {% if page_slug == 'athletes' %}is-active{% endif %}" aria-current="{% if page_slug == 'athletes' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Athletes</span>
-      </a>
-      <a href="{{ url_for('weight_room_page') }}" class="sidebar__link {% if page_slug == 'weightroom' %}is-active{% endif %}" aria-current="{% if page_slug == 'weightroom' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Weight Room</span>
-      </a>
-      <a href="{{ url_for('training_page') }}" class="sidebar__link {% if page_slug == 'throwai' %}is-active{% endif %}" aria-current="{% if page_slug == 'throwai' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>ThrowAI</span>
-      </a>
-      <a href="{{ url_for('reports_page') }}" class="sidebar__link {% if page_slug == 'reports' %}is-active{% endif %}" aria-current="{% if page_slug == 'reports' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Reports</span>
-      </a>
-      <a href="{{ url_for('metrics_help') }}" class="sidebar__link {% if page_slug == 'metrics_help' %}is-active{% endif %}" aria-current="{% if page_slug == 'metrics_help' %}page{% endif %}">
-        <span class="nav-icon" aria-hidden="true"></span>
-        <span>Load & readiness</span>
-      </a>
-    </nav>
-    <div class="sidebar__actions">
-      <a class="btn btn-ghost" href="{{ url_for('sessions_page') }}">Log session</a>
-      <form method="post" action="{{ url_for('auth_logout') }}">
-        <button type="submit" class="btn btn-ghost">Sign out</button>
-      </form>
-    </div>
   </aside>
-  <main class="app-main" data-page="{{ page_slug }}">
+  {% endif %}
+  <main class="app-main" id="app-content" data-page="{{ page_slug }}">
     <div class="main-inner">
       <header class="topbar">
         <div class="topbar__title">
-          <p class="eyebrow">Control room</p>
-          <h1>{{ page_title if page_title else (page_slug|replace('_', ' ')|title if page_slug else 'Overview') }}</h1>
+          <h1>{{ page_title or (page_slug|replace('_', ' ')|title) }}</h1>
+          {% block topbar_description %}{% endblock %}
         </div>
         <div class="topbar__actions">
-          {% block topbar_actions %}
-          <a class="btn btn-soft" href="{{ url_for('sessions_page') }}?range=this_week">Plan week</a>
-          <a class="btn btn-ghost" href="{{ url_for('analytics_page') }}#load-readiness">Monitor load</a>
-          <a class="btn btn-primary" href="{{ url_for('reports_page') }}?range=this_week">Generate report</a>
-          {% endblock %}
+          {%- block topbar_actions -%}
+          {%- if g.user and g.user.role != 'player' and request.endpoint not in ('sessions_page', 'privacy') -%}
+          <a class="btn btn-primary" href="{{ url_for('sessions_page') }}">{{ icon('add', 17) }} Log session</a>
+          {%- endif -%}
+          {%- endblock -%}
         </div>
       </header>
+      {% for category, message in get_flashed_messages(with_categories=true) %}
+      <div class="{{ 'alert' if category == 'error' else 'panel' }}" role="{{ 'alert' if category == 'error' else 'status' }}">{{ message }}</div>
+      {% endfor %}
       {% block content %}{% endblock %}
     </div>
   </main>

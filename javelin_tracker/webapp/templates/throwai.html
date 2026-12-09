@@ -2,20 +2,11 @@
 
 {% block content %}
 <section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>ThrowAI</h3>
-      <p class="muted">Experimental tools to forecast performance and surface coaching cues.</p>
-    </div>
-  </header>
-  {% if dashboard_onboarding and dashboard_onboarding.demo_data_active %}
-  <div class="panel-note muted small">Any sample insights shown here are demo-only and will be replaced once you log real data.</div>
-  {% endif %}
   <form id="forecastForm" class="stack-form">
     <div class="form-grid">
       <label>
         <span>Athlete</span>
-        <select name="athlete" data-athlete-select>
+        <select name="athlete" data-athlete-select required>
           <option value="">Select athlete</option>
         </select>
       </label>
@@ -26,54 +17,21 @@
     </div>
     <div class="form-actions">
       <button type="submit" class="btn btn-primary">Run forecast</button>
-      <p class="muted small">Forecasts combine PBs, recent load, and tags to shape guidance.</p>
-      <a class="muted small" href="{{ url_for('metrics_help') }}">How we calculate forecasts</a>
+      <p class="muted small">Each metric needs 5 unique logged days spanning 14 days before projections unlock for that athlete.</p>
+      <a class="muted small" href="{{ url_for('metrics_help') }}#forecasts">How forecasts are calculated</a>
     </div>
   </form>
   <div class="subpanel forecast-card">
     <header class="panel-header">
       <div>
         <h4>Forecasts</h4>
-        <p class="muted small">Projected throws and load based on your athlete’s history and tags.</p>
+        <p class="muted small">Projections calculated from the athlete’s logged history.</p>
       </div>
     </header>
     <div id="forecastOutput" class="forecast-body" aria-live="polite">
-      <div class="muted">Select an athlete to see forecasts.</div>
+      <div class="muted">Select an athlete and run a forecast.</div>
     </div>
   </div>
 </section>
 
-<section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>Program intelligence</h3>
-      <p class="muted">PB chasing, risk flags, and readiness board in one view.</p>
-    </div>
-  </header>
-  <div class="summary-grid">
-    <div>
-      <p class="panel-label">Signals</p>
-      <ul id="trainingIntelList" class="intel-list"></ul>
-      <p class="muted small" id="intelRiskSummary"></p>
-    </div>
-    <div>
-      <p class="panel-label">Readiness board</p>
-      <div id="readinessBoard" class="intel-card muted">Need more data to gauge readiness.</div>
-    </div>
-    <div>
-      <p class="panel-label">PB focus</p>
-      <ul id="pbList" class="intel-list"></ul>
-      <p class="muted small" id="intelPbSummary"></p>
-    </div>
-    <div>
-      <p class="panel-label">Risk windows</p>
-      <ul id="trainingRiskList" class="intel-list"></ul>
-      <p class="muted small">High-risk dates to manage ACWR.</p>
-    </div>
-    <div class="full">
-      <p class="panel-label">Readiness summary</p>
-      <div id="intelReadiness" class="muted">Need more data to gauge readiness.</div>
-    </div>
-  </div>
-</section>
 {% endblock %}

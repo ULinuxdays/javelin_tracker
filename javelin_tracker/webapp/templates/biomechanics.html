@@ -5,22 +5,15 @@
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js" crossorigin="anonymous"></script>
-  <style>
-    .manual-marker-grid { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
-    .manual-video-wrap { position: relative; max-width: 720px; width: 100%; }
-    .manual-video { width: 100%; height: auto; border-radius: 6px; background: #0a0a0a; }
-    .manual-canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
-    .manual-controls { display: flex; flex-direction: column; gap: 8px; min-width: 220px; }
-  </style>
+  <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.28.5/babel.min.js" crossorigin="anonymous"></script>
 {% endblock %}
 
 {% block content %}
 <section class="panel">
   <header class="panel-header">
     <div>
-      <h3>Biomechanics</h3>
-      <p class="muted">Drag a video, run pose + metrics, then review angles, issues, and coaching cues.</p>
+      <h2>Analyze a video</h2>
+      <p class="muted">Upload a javelin video to review pose tracking and measured angles.</p>
     </div>
   </header>
 
@@ -30,48 +23,47 @@
       <div class="biomech-lab-row">
         <label class="input-label flex-1">
           Athlete
-          <input id="biomechLabAthlete" class="input" list="athleteOptions" placeholder="Start typing a name…" />
+          <input id="biomechLabAthlete" class="input" list="athleteOptions" required />
         </label>
         <label class="input-label">
           Date
           <input id="biomechLabDate" class="input" type="date" />
         </label>
         <label class="input-label">
-          Best (m)
-          <input id="biomechLabBest" class="input" type="number" step="0.01" min="0" placeholder="0 (optional)" />
+          Recorded distance (m)
+          <input id="biomechLabBest" class="input" type="number" step="0.01" min="0" required />
         </label>
       </div>
-      <p class="muted small">Tip: leave Best blank if unknown — you can edit the session later.</p>
     </div>
 
     <div class="subpanel">
       <p class="section-label">Video</p>
-      <div id="biomechDropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop a video to analyze">
+      <div id="biomechDropzone" class="dropzone">
         <div class="dropzone__inner">
-          <p class="dropzone__title">Drag &amp; drop a video</p>
-          <p class="muted small">or</p>
+          <p class="dropzone__title">Choose a video</p>
           <button type="button" class="btn btn-soft" id="biomechBrowseButton">Browse files</button>
           <input type="file" id="biomechFileInput" accept="video/*" hidden />
+          <p class="muted small dropzone__hint">You can also drag a file here.</p>
           <p class="muted small">mp4, mov, avi, mkv · max 100MB</p>
-          <p class="muted small" id="biomechSelectedFile">No file selected.</p>
+          <p class="muted small" id="biomechSelectedFile" aria-live="polite">No file selected.</p>
         </div>
       </div>
 
       <div class="biomech-lab-actions">
         <button type="button" class="btn btn-primary" id="biomechAnalyzeButton" disabled>Analyze</button>
         <button type="button" class="btn btn-ghost" id="biomechResetButton" disabled>Reset</button>
-        <span class="muted small" id="biomechSessionLink"></span>
-        <label class="muted small inline-label" style="margin-left: 12px;">
+        <label class="muted small inline-label">
           <input type="checkbox" id="biomechManualMode" />
           Manual markers (skip auto tracking)
         </label>
+        <p class="muted small" id="biomechSessionLink"></p>
       </div>
 
       <div id="biomechLabProgress" class="biomech-lab-progress" style="display: none;">
         <div class="progress-bar" role="progressbar" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100">
           <div class="progress-bar__fill" id="biomechLabProgressFill" style="width: 0%;"></div>
         </div>
-        <p class="muted small" id="biomechLabStatus">Ready.</p>
+        <p class="muted small" id="biomechLabStatus" role="status">Ready.</p>
       </div>
     </div>
   </div>
@@ -79,30 +71,35 @@
 
 <section class="panel" id="biomechResultsPanel" style="display: none;">
   <header class="panel-header">
-    <div>
-      <h3>Analysis</h3>
-      <p class="muted small">Progress and results appear here once the upload starts.</p>
-    </div>
+    <h3>Analysis</h3>
   </header>
 
   <div id="manualMarkerPanel" class="subpanel" style="display: none;">
     <p class="section-label">Manual markers</p>
-    <p class="muted small">Mark required joints only: waist, shoulders, elbows, wrists, knees, ankles. Click a joint name, then click on the frame to place it.</p>
+    <p class="muted small">Pause or scrub to a frame, choose a joint, then tap or click the frame to place its marker.</p>
     <div class="manual-marker-grid">
-      <div class="manual-video-wrap">
-        <video id="manualMarkerVideo" class="manual-video" controls crossorigin="anonymous"></video>
-        <canvas id="manualMarkerCanvas" class="manual-canvas"></canvas>
+      <div class="manual-player">
+        <div class="manual-video-wrap">
+          <video id="manualMarkerVideo" class="manual-video" playsinline preload="metadata"></video>
+          <canvas id="manualMarkerCanvas" class="manual-canvas" aria-hidden="true"></canvas>
+        </div>
+        <div class="manual-transport">
+          <button type="button" class="btn btn-soft" id="manualMarkerPlay" disabled>Play</button>
+          <label class="manual-position">
+            <span>Video position</span>
+            <input id="manualMarkerSeek" type="range" min="0" max="0" step="any" value="0" disabled />
+          </label>
+        </div>
       </div>
       <div class="manual-controls">
         <label class="input-label">
           Joint
           <select id="manualMarkerSelect" class="input"></select>
         </label>
-        <button type="button" class="btn btn-soft" id="manualMarkerSaveFrame">Save frame markers</button>
-        <button type="button" class="btn btn-ghost" id="manualMarkerClear">Clear current frame</button>
-        <button type="button" class="btn btn-primary" id="manualMarkerSubmit">Run analysis with manual markers</button>
-        <p class="muted small" id="manualMarkerStatus"></p>
-        <p class="muted small">Tip: pause the video at the release frame, place markers, save, then move to other key frames if needed.</p>
+        <button type="button" class="btn btn-soft" id="manualMarkerSaveFrame" disabled>Save frame markers</button>
+        <button type="button" class="btn btn-ghost" id="manualMarkerClear" disabled>Clear current frame</button>
+        <button type="button" class="btn btn-primary" id="manualMarkerSubmit" disabled>Run analysis with manual markers</button>
+        <p class="muted small" id="manualMarkerStatus" role="status"></p>
       </div>
     </div>
   </div>

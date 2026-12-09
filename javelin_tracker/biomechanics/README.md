@@ -190,10 +190,12 @@ Fail-soft behavior:
 - The web UI overlay uses `pose_present` / `landmarks_sane` to avoid drawing anchors on invalid frames and applies a per-joint missing-data policy (skip/hold/interpolate/fade) for visualization; see `docs/missing_data_handling_policy.md`.
 
 Untrackable policy:
-- If pose is missing for too many **consecutive** frames, processing fails with a clear error (shown in the UI).
-- Configure the tolerance with:
+- A ~2s detection gap **after successful tracking** is treated as a miss to recover from (detector/ROI reset), not a fatal error.
+- Processing only fails as “untrackable” when a pose was **never** acquired and the consecutive-miss limit is hit (cold-start).
+- Configure the cold-start tolerance with:
   - `THROWS_TRACKER_POSE_MAX_CONSECUTIVE_MISSING_FRAMES` (int), or
   - `THROWS_TRACKER_POSE_MAX_CONSECUTIVE_MISSING_SECONDS` (float; default ≈2s)
+- On macOS, PoseLandmarker is forced onto the CPU delegate to avoid GPU/OpenGL init failures.
 
 ## Adding New Metrics
 - Place computation helpers in `metrics/` (e.g., joint angle time series, release velocity).

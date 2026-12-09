@@ -1,33 +1,24 @@
-{% extends "base.html" %}
+{% extends "auth_base.html" %}
 
-{% block body %}
-<main class="auth-shell" data-page="login">
-  <section class="auth-card">
-    <div class="auth-header">
-      <div class="auth-brand">
-        <span class="brand-dot"></span>
-        <div>
-          <p class="eyebrow muted">KinemathX</p>
-          <h1>KinemathX</h1>
-        </div>
-      </div>
-      <p class="muted">Access your dashboards, logs, and ThrowAI tools.</p>
-    </div>
-    {% if error %}
-    <div class="alert">{{ error }}</div>
-    {% endif %}
+{% block title %}Sign in | KinemathX{% endblock %}
+
+{% block auth_heading %}
+<h1 id="auth-title">Sign in</h1>
+<p class="muted">Open your coaching workspace or player dashboard.</p>
+{% endblock %}
+
+{% block auth_form %}
     <form method="post" class="stack-form">
+      {% include "_account_type.html" %}
       <label>
         <span>Email</span>
-        <input type="email" name="email" placeholder="coach@example.com" required />
+        <input type="email" name="email" autocomplete="username" value="{{ request.form.get('email', '') }}" required />
       </label>
       <label>
         <span>Password</span>
-        <input type="password" name="password" required />
+        <input type="password" name="password" autocomplete="current-password" required />
       </label>
-      <button type="submit" class="btn btn-primary">Continue</button>
-      <p class="muted small">No account? <a href="{{ url_for('register') }}">Create one</a></p>
+      <button type="submit" class="btn btn-primary">Sign in</button>
+      <p class="muted small">No account? <a href="{{ url_for('register', account_type=account_type or 'coach') }}">Create one</a></p>
     </form>
-  </section>
-</main>
 {% endblock %}

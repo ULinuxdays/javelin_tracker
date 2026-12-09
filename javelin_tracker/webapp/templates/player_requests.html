@@ -1,0 +1,75 @@
+{% extends "app_base.html" %}
+
+{% block topbar_description %}
+<p>Connect players to their roster profiles so they can see their training history.</p>
+{% endblock %}
+
+{% block content %}
+<section class="panel">
+  <header class="panel-header">
+    <div>
+      <h2>Pending requests</h2>
+      <p class="muted">Players can request to join using your KinemathX email, <strong>{{ g.user.email }}</strong>.</p>
+    </div>
+  </header>
+  {% for invitation, player in invitations %}
+  <form class="subpanel player-request" method="post" action="{{ url_for('review_player_request', request_id=invitation.id) }}">
+    <header class="panel-header">
+      <div>
+        <h3>{{ player.name if player else 'Player' }}</h3>
+        {% if player %}<p class="muted">{{ player.email }}</p>{% endif %}
+      </div>
+      <span class="connection-status connection-status--pending">Pending</span>
+    </header>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <div class="form-grid">
+      <div>
+        <label for="roster-profile-{{ invitation.id }}"><span>Roster profile</span></label>
+        <select id="roster-profile-{{ invitation.id }}" name="profile" required>
+          {% if available_profiles %}<option value="">Choose a profile</option>{% endif %}
+          <option value="new">Create a profile</option>
+          {% for athlete in available_profiles %}
+          <option value="{{ athlete.id }}">{{ athlete.name }}{% if athlete.team %} · {{ athlete.team }}{% endif %}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <label>
+        <span>Name for a new profile</span>
+        <input name="roster_name" maxlength="120" value="{{ player.name if player else '' }}" />
+      </label>
+    </div>
+    <div class="action-buttons">
+      <button class="btn btn-primary" name="decision" value="approve" type="submit">Approve request</button>
+      <button class="btn btn-ghost" name="decision" value="decline" type="submit" formnovalidate>Decline</button>
+    </div>
+  </form>
+  {% else %}
+  <p class="muted">No pending requests.</p>
+  {% endfor %}
+</section>
+
+<section class="panel">
+  <header class="panel-header">
+    <h2>Connected players</h2>
+    <a href="{{ url_for('athletes_page') }}">Open roster</a>
+  </header>
+  {% if connected %}
+  <div class="table-wrapper">
+    <table class="data-table" data-mobile-cards="true">
+      <thead><tr><th scope="col">Player</th><th scope="col">Roster profile</th><th scope="col">Team</th></tr></thead>
+      <tbody>
+        {% for connection, player, athlete in connected %}
+        <tr>
+          <td data-label="Player">{{ player.name if player else 'Player' }}</td>
+          <td data-label="Roster profile">{{ athlete.name if athlete else 'Missing profile' }}</td>
+          <td data-label="Team">{{ athlete.team or 'Unassigned' if athlete else '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Approved players will appear here.</p>
+  {% endif %}
+</section>
+{% endblock %}

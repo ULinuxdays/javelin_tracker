@@ -19,7 +19,10 @@ from javelin_tracker.biomechanics.config import (
     FRAME_SMOOTHING_WINDOW,
     VALID_FRAME_THRESHOLD,
 )
-from javelin_tracker.biomechanics.pose_estimation.pose_detector import PoseDetector
+from javelin_tracker.biomechanics.pose_estimation.pose_detector import (
+    PoseDetector,
+    landmarks_collapse_to_corner,
+)
 from javelin_tracker.biomechanics.pose_estimation.optical_flow_refiner import OpticalFlowLandmarkRefiner
 from javelin_tracker.biomechanics.pose_estimation.calibrated_postprocessor import (
     CalibratedPostProcessor,
@@ -1102,6 +1105,10 @@ def _sanitize_landmarks(
 
     info["non_finite"] = int(non_finite)
     pose_present = bool(any(conf > float(min_present_conf) for conf in confs))
+    if pose_present and landmarks_collapse_to_corner(out, min_conf=float(min_present_conf)):
+        info["corner_collapse"] = True
+        out = [(0.0, 0.0, 0.0, 0.0) for _ in range(expected_len)]
+        pose_present = False
     sane = bool(not info["missing"] and int(info["original_len"] or 0) == expected_len and non_finite == 0)
     return out, pose_present, sane, info
 
@@ -1203,6 +1210,9 @@ class PosePipeline:
                 except Exception:
                     max_missing_frames = None
             if max_missing_frames is None:
+                # 2s is a *reacquisition* window, not a reason to abort a clip
+                # that already tracked successfully. Cold-start (never acquired
+                # a pose) still fails after this many consecutive misses.
                 max_missing_seconds = 2.0
                 if max_missing_seconds_raw:
                     try:
@@ -1296,6 +1306,11 @@ class PosePipeline:
             lr_sanity_swaps_frames = 0
             lr_sanity_uncertain_total = 0
             lr_sanity_uncertain_frames = 0
+            acquired_pose_frames = 0
+            reacquire_reset_done = False
+            reacquire_frames = 10
+            if max_missing_frames and max_missing_frames > 0:
+                reacquire_frames = max(3, min(10, int(max_missing_frames)))
             def _report_progress() -> None:
                 nonlocal last_progress_cb
                 if progress_callback is None:
@@ -1345,10 +1360,19 @@ class PosePipeline:
                                 break
 
                     if result is None:
-                        processed_frames += 1
-                        progress.update(task, advance=1)
-                        _report_progress()
-                        continue
+                        warnings.append(f"Frame {frame_idx} produced no detector result; treating as a missing pose.")
+                        result = {
+                            "frame_idx": int(frame_idx),
+                            "timestamp": 0.0,
+                            "landmarks": [(0.0, 0.0, 0.0, 0.0) for _ in range(33)],
+                            "hands_data": {"left": [], "right": []},
+                            "pose_confidence_avg": 0.0,
+                        }
+                        if hasattr(self.detector, "reset_tracking_state"):
+                            try:
+                                self.detector.reset_tracking_state(recreate=False)
+                            except Exception as reset_exc:
+                                logger.warning("Detector reset after empty result failed: %s", reset_exc)
 
                     stop_after_frame = False
                     raw_landmarks = result.get("landmarks") if isinstance(result, dict) else None
@@ -1496,21 +1520,44 @@ class PosePipeline:
                                 frame_idx,
                                 missing_streak,
                             )
-                        # After a sustained missing streak, reset the detector's
-                        # internal timestamp to recover from stale state that can
-                        # arise after a monotonicity error.
-                        if missing_streak == 10 and hasattr(self.detector, '_last_video_ts'):
-                            logger.info("Resetting detector timestamp after %s missing frames.", missing_streak)
-                            self.detector._last_video_ts = -1
-                        if max_missing_frames and max_missing_frames > 0 and missing_streak >= max_missing_frames:
-                            fatal_error = (
-                                f"Pose not detected for {missing_streak} consecutive frames "
-                                f"(max={max_missing_frames}). Video appears untrackable."
+                        # After a sustained miss, reset tracker/ROI/timestamps so
+                        # VIDEO-mode state and a corner-locked ROI cannot poison
+                        # the frames that follow.
+                        if missing_streak >= reacquire_frames and not reacquire_reset_done:
+                            logger.info(
+                                "Resetting detector after %s missing frames so pose can be re-acquired.",
+                                missing_streak,
                             )
-                            warnings.append(fatal_error)
-                            stop_after_frame = True
+                            if hasattr(self.detector, "reset_tracking_state"):
+                                try:
+                                    self.detector.reset_tracking_state(recreate=True)
+                                except Exception as reset_exc:
+                                    logger.warning("Detector reacquire reset failed: %s", reset_exc)
+                                    if hasattr(self.detector, "_last_video_ts"):
+                                        self.detector._last_video_ts = -1
+                            elif hasattr(self.detector, "_last_video_ts"):
+                                self.detector._last_video_ts = -1
+                            reacquire_reset_done = True
+                        if max_missing_frames and max_missing_frames > 0 and missing_streak >= max_missing_frames:
+                            # Only abort when the clip never acquired a pose.
+                            # A mid-video 2s blink after successful tracking is a
+                            # gap to recover from, not an untrackable video.
+                            if acquired_pose_frames <= 0:
+                                fatal_error = (
+                                    f"Pose not detected for {missing_streak} consecutive frames "
+                                    f"(max={max_missing_frames}). Video appears untrackable."
+                                )
+                                warnings.append(fatal_error)
+                                stop_after_frame = True
+                            elif missing_streak == max_missing_frames:
+                                warnings.append(
+                                    f"Pose missing for {missing_streak} consecutive frames after "
+                                    f"{acquired_pose_frames} tracked frames; continuing and attempting re-acquisition."
+                                )
                     else:
                         missing_streak = 0
+                        reacquire_reset_done = False
+                        acquired_pose_frames += 1
                         prev_lr_landmarks = list(landmarks)
                         prev_lr_frame_idx = int(frame_idx)
                     if not pose_present:
@@ -1522,6 +1569,11 @@ class PosePipeline:
                             flow_refiner.reset()
                     coords = np.array([[x, y, z] for (x, y, z, _conf) in landmarks], dtype=float)
                     confidences = np.array([conf for (_x, _y, _z, conf) in landmarks], dtype=float)
+                    if not pose_present:
+                        # Store missing poses as NaN, not (0,0), so Kalman/smoothing
+                        # cannot pull joints toward the origin/corners.
+                        coords[:] = np.nan
+                        confidences[:] = 0.0
 
                     conf_valid_ratio = float(np.mean(confidences >= CONFIDENCE_THRESHOLD))
                     is_valid = conf_valid_ratio >= VALID_FRAME_THRESHOLD

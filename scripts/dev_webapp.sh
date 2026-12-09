@@ -13,7 +13,7 @@ fi
 
 bootstrap_if_needed() {
   if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
-    if "$ROOT_DIR/.venv/bin/python" -c "import flask" >/dev/null 2>&1; then
+    if "$ROOT_DIR/.venv/bin/python" -c "import flask, dotenv, google.auth" >/dev/null 2>&1; then
       return 0
     fi
   fi
@@ -23,7 +23,7 @@ bootstrap_if_needed() {
 
 if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
   PY="$ROOT_DIR/.venv/bin/python"
-  if ! "$PY" -c "import flask" >/dev/null 2>&1; then
+  if ! "$PY" -c "import flask, dotenv, google.auth" >/dev/null 2>&1; then
     bootstrap_if_needed
     PY="$ROOT_DIR/.venv/bin/python"
   fi
@@ -37,4 +37,4 @@ export FLASK_DEBUG="${FLASK_DEBUG:-1}"
 export PYTHONPATH="${PYTHONPATH:-$ROOT_DIR}"
 
 echo "Starting web app on http://127.0.0.1:${PORT} ..."
-exec "$PY" -m javelin_tracker.webapp
+exec "$PY" -m flask --app javelin_tracker.webapp run --host 127.0.0.1 --port "$PORT" --without-threads

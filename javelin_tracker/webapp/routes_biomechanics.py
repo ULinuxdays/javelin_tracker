@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import shutil
-import sqlite3
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +11,7 @@ from pathlib import Path
 
 from flask import g, jsonify, request, send_file
 
-from javelin_tracker import storage
+from javelin_tracker import artifacts, firestore, storage
 from javelin_tracker.biomechanics import BIOMECHANICS_LOGGER as logger
 from javelin_tracker.biomechanics.comparison.reporter import generate_comparison_report
 from javelin_tracker.biomechanics.feedback.generator import generate_feedback
@@ -65,7 +63,6 @@ ALLOWED_LANDMARK_INDICES: tuple[int, ...] = tuple(
 BASE_DIR = Path(__file__).resolve().parents[2]
 BIOMECH_DIR = BASE_DIR / "data" / "biomechanics"
 VIDEO_DIR = BIOMECH_DIR / "videos"
-DB_PATH = BIOMECH_DIR / "biomechanics_jobs.db"
 EXECUTOR = ThreadPoolExecutor(max_workers=2)
 
 
@@ -122,6 +119,17 @@ def _sanitize_landmarks_payload(
             pose_present = True
         out.append((float(x), float(y), float(z), float(c)))
 
+    try:
+        from javelin_tracker.biomechanics.pose_estimation.pose_detector import (
+            landmarks_collapse_to_corner,
+        )
+
+        if pose_present and landmarks_collapse_to_corner(out, min_conf=float(min_present_conf)):
+            pose_present = False
+            out = [(0.0, 0.0, 0.0, 0.0) for _ in range(expected_len)]
+    except Exception:
+        pass
+
     if allowed_indices is not None:
         allowed_set = set(int(i) for i in allowed_indices)
         for idx in range(len(out)):
@@ -151,19 +159,21 @@ def _coerce_manual_landmarks(
             break
         item = raw[idx]
         x = y = z = c = 0.0
-        if isinstance(item, dict):
-            x = float(item.get("x", 0.0) or 0.0)
-            y = float(item.get("y", 0.0) or 0.0)
-            z = float(item.get("z", 0.0) or 0.0)
-            c = float(item.get("confidence", item.get("c", 1.0)))
-        elif isinstance(item, (list, tuple)):
-            try:
+        try:
+            if isinstance(item, dict):
+                x = float(item["x"])
+                y = float(item["y"])
+                z = float(item.get("z", 0.0))
+                c = float(item.get("confidence", item.get("c", 1.0)))
+            elif isinstance(item, (list, tuple)):
                 x = float(item[0])
                 y = float(item[1])
                 z = float(item[2]) if len(item) > 2 else 0.0
                 c = float(item[3]) if len(item) > 3 else 1.0
-            except Exception:
-                x = y = z = c = 0.0
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if not all(math.isfinite(number) for number in (x, y, z, c)):
+            continue
 
         target_indices = JOINT_TO_LANDMARKS.get(joint_name, ())
         for lm_idx in target_indices:
@@ -171,72 +181,6 @@ def _coerce_manual_landmarks(
                 continue
             full[lm_idx] = (x, y, z, max(0.0, c))
     return full
-
-
-def _merge_manual_landmarks(
-    pose_payload: dict,
-    manual_frames: list[dict],
-    *,
-    expected_len: int = 33,
-    joint_order: tuple[str, ...] = MANUAL_JOINTS,
-    allowed_indices: tuple[int, ...] = ALLOWED_LANDMARK_INDICES,
-) -> dict:
-    """Inject user-supplied landmarks into an auto-tracked payload."""
-    frames = pose_payload.get("frames") if isinstance(pose_payload, dict) else None
-    if not isinstance(frames, list):
-        frames = []
-    index = {}
-    for frame in frames:
-        if not isinstance(frame, dict):
-            continue
-        try:
-            idx = int(frame.get("frame_idx"))
-        except Exception:
-            continue
-        index[idx] = frame
-
-    for manual in manual_frames:
-        if not isinstance(manual, dict):
-            continue
-        try:
-            idx = int(manual.get("frame_idx"))
-        except Exception:
-            idx = len(frames)
-        ts = manual.get("timestamp_ms")
-        landmarks = _coerce_manual_landmarks(
-            manual.get("landmarks"),
-            expected_len=expected_len,
-            joint_order=joint_order,
-        )
-        target = index.get(idx)
-        if target is None:
-            target = {
-                "frame_idx": idx,
-                "timestamp_ms": ts,
-                "landmarks": landmarks,
-                "pose_present": True,
-                "valid": True,
-                "landmarks_sane": True,
-            }
-            frames.append(target)
-            index[idx] = target
-        else:
-            target["landmarks"] = landmarks
-            target["pose_present"] = True
-            target["valid"] = True
-            target["landmarks_sane"] = True
-            target["manual_override"] = True
-            if ts is not None:
-                target["timestamp_ms"] = ts
-
-    # Keep frames ordered by frame_idx when possible.
-    try:
-        frames.sort(key=lambda f: int(f.get("frame_idx", 0)))
-    except Exception:
-        pass
-    pose_payload["frames"] = frames
-    pose_payload["allowed_landmarks"] = list(allowed_indices)
-    return pose_payload
 
 
 def _mask_disallowed_landmarks(payload: dict, allowed_indices: tuple[int, ...] = ALLOWED_LANDMARK_INDICES) -> dict:
@@ -266,58 +210,56 @@ def _mask_disallowed_landmarks(payload: dict, allowed_indices: tuple[int, ...] =
     return payload
 
 
-def _init_db() -> None:
-    BIOMECH_DIR.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS jobs (
-                id TEXT PRIMARY KEY,
-                session_id TEXT,
-                status TEXT,
-                percent REAL,
-                error TEXT,
-                created_at REAL
-            )
-            """
-        )
-        conn.commit()
-
-
 def _update_job(
     job_id: str, status: str, percent: float = 0.0, error: str | None = None, session_id: str | None = None
 ) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO jobs (id, session_id, status, percent, error, created_at) VALUES (?, COALESCE(?, (SELECT session_id FROM jobs WHERE id=?)), ?, ?, ?, strftime('%s','now'))",
-            (job_id, session_id, job_id, status, percent, error),
-        )
-        conn.commit()
+    if session_id is None:
+        existing = _get_job(job_id)
+        session_id = existing.get("session_id") if existing else None
+    _set_job(job_id, session_id, status, percent, error)
 
 
-def _set_job(job_id: str, session_id: str, status: str, percent: float = 0.0, error: str | None = None) -> None:
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO jobs (id, session_id, status, percent, error, created_at) VALUES (?, ?, ?, ?, ?, strftime('%s','now'))",
-            (job_id, session_id, status, percent, error),
-        )
-        conn.commit()
+def _set_job(job_id: str, session_id: str | None, status: str, percent: float = 0.0, error: str | None = None) -> None:
+    firestore.get_store().set(f"biomechanicsJobs/{job_id}", {
+        "id": job_id, "session_id": session_id, "status": status,
+        "percent_complete": float(percent), "error_message": error, "updated_at": _now_iso(),
+    })
 
 
 def _get_job(job_id: str) -> dict | None:
-    if not DB_PATH.exists():
-        return None
-    with sqlite3.connect(DB_PATH) as conn:
-        row = conn.execute("SELECT id, session_id, status, percent, error FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if not row:
-            return None
-        return {
-            "id": row[0],
-            "session_id": row[1],
-            "status": row[2],
-            "percent_complete": float(row[3]),
-            "error_message": row[4],
-        }
+    return firestore.get_store().get(f"biomechanicsJobs/{job_id}")
+
+
+def _publish_analysis(job_id: str, pose_path: Path, metrics_path: Path) -> str:
+    for path in (
+        pose_path,
+        pose_path.with_name("confidence_report.json"),
+        pose_path.with_name("confidence_log.jsonl"),
+        metrics_path,
+        metrics_path.with_name("comparison_report.json"),
+        metrics_path.with_name("feedback.json"),
+    ):
+        if path.is_file():
+            artifacts.save(f"analysis/{job_id}/{path.name}", path)
+    return f"firestore:analysis/{job_id}/metrics.json"
+
+
+def _restore_analysis(session: dict, path: Path) -> bool:
+    result_path = session.get("biomechanics_result_path") or ""
+    if result_path.startswith("firestore:"):
+        job_id = session.get("biomechanics_analysis_id") or session.get("video_id")
+        return path.is_file() or artifacts.materialize(f"analysis/{job_id}/{path.name}", path)
+    return path.is_file()
+
+
+def _video_source(session: dict, session_id: str) -> Path | None:
+    name = session.get("video_artifact")
+    if name:
+        key = Path(name).parent.name
+        path = VIDEO_DIR / key / "raw.mp4"
+        return path if path.is_file() or artifacts.materialize(name, path) else None
+    legacy = VIDEO_DIR / session_id / "raw.mp4"
+    return legacy if legacy.is_file() else None
 
 
 def _now_iso() -> str:
@@ -331,14 +273,14 @@ def _webapp_sessions_file(user_id: str) -> Path:
 def _update_session_biomechanics(
     session_id: str,
     *,
-    user_id: str | None,
+    sessions_file: Path | None,
     patch: dict[str, object],
+    expected_job_id: str | None = None,
 ) -> None:
-    if not user_id:
-        return
-    sessions_file = _webapp_sessions_file(user_id)
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    storage.update_session_by_id(session_id, patch, sessions_file=sessions_file)
+    if sessions_file is not None:
+        storage.update_session_by_id(
+            session_id, patch, sessions_file=sessions_file, expected_job_id=expected_job_id,
+        )
 
 
 def _try_write_json(path: Path, payload: object) -> None:
@@ -346,7 +288,9 @@ def _try_write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def _process_video_job(job_id: str, session_id: str, video_path: Path, user_id: str | None = None) -> None:
+def _process_video_job(
+    job_id: str, session_id: str, video_path: Path, sessions_file: Path | None = None,
+) -> None:
     metrics_path: Path | None = None
     try:
         # Percent values are used by the frontend progress bar; keep them monotonic and
@@ -424,14 +368,13 @@ def _process_video_job(job_id: str, session_id: str, video_path: Path, user_id: 
 
         metrics_result = metrics_pipeline.compute_metrics(
             payload,
-            output_dir=BIOMECH_DIR / "sessions",
+            output_dir=BIOMECH_DIR / "sessions" / job_id,
             progress_callback=_metrics_progress,
         )
         raw_metrics_path = metrics_result.get("output_path")
-        if isinstance(raw_metrics_path, str) and raw_metrics_path.strip():
-            metrics_path = Path(raw_metrics_path)
-        else:
-            metrics_path = None
+        metrics_path = Path(raw_metrics_path) if raw_metrics_path else None
+        if not metrics_path or not metrics_path.is_file():
+            raise RuntimeError("Analysis did not produce a metrics file.")
 
         _update_job(job_id, "processing", METRICS_END, session_id=session_id)
 
@@ -458,17 +401,12 @@ def _process_video_job(job_id: str, session_id: str, video_path: Path, user_id: 
                 except Exception as exc:
                     logger.warning("Feedback generation skipped for session %s: %s", session_id, exc)
 
-        if metrics_path is not None and metrics_path.exists():
-            try:
-                relative_metrics_path = str(metrics_path.relative_to(BASE_DIR))
-            except Exception:
-                relative_metrics_path = str(metrics_path)
-        else:
-            relative_metrics_path = None
+        relative_metrics_path = _publish_analysis(job_id, output_path, metrics_path)
 
         _update_session_biomechanics(
             session_id,
-            user_id=user_id,
+            sessions_file=sessions_file,
+            expected_job_id=job_id,
             patch={
                 "video_id": job_id,
                 "biomechanics_analysis_id": job_id,
@@ -485,7 +423,8 @@ def _process_video_job(job_id: str, session_id: str, video_path: Path, user_id: 
         try:
             _update_session_biomechanics(
                 session_id,
-                user_id=user_id,
+                sessions_file=sessions_file,
+                expected_job_id=job_id,
                 patch={
                     "video_id": job_id,
                     "biomechanics_analysis_id": job_id,
@@ -502,75 +441,19 @@ def _process_manual_job(
     job_id: str,
     session_id: str,
     pose_payload: dict,
-    user_id: str | None = None,
+    sessions_file: Path | None = None,
 ) -> None:
-    """
-    Run ML tracking and then inject user-supplied landmarks to stabilise/override.
-    Falls back to manual-only metrics if pose deps are unavailable.
-    """
+    """Compute metrics from the frames the coach marked."""
     metrics_path: Path | None = None
     try:
-        POSE_END = 45.0
         METRICS_END = 94.0
         REPORT_END = 98.0
         FEEDBACK_END = 99.0
 
         _update_job(job_id, "processing", 10.0, session_id=session_id)
 
-        manual_frames = pose_payload.get("frames") if isinstance(pose_payload, dict) else []
-        if not isinstance(manual_frames, list):
-            manual_frames = []
-        joint_order = tuple(pose_payload.get("manual_joint_order") or MANUAL_JOINTS)
-        joint_order = tuple(name for name in joint_order if name in JOINT_TO_LANDMARKS) or MANUAL_JOINTS
-
-        auto_payload = None
-        video_path = VIDEO_DIR / session_id / "raw.mp4"
-        if PosePipeline is not None and video_path.exists():
-            try:
-                pipeline = PosePipeline()
-
-                def _pose_progress(done_frames: int, total_frames: int) -> None:
-                    total = int(total_frames or 0)
-                    done = int(done_frames or 0)
-                    if total <= 0:
-                        return
-                    frac = float(max(0.0, min(1.0, float(done) / float(total))))
-                    pct = float(10.0 + frac * (POSE_END - 10.0))
-                    _update_job(job_id, "processing", float(min(POSE_END - 1.0, pct)), session_id=session_id)
-
-                result = pipeline.process_video(
-                    video_path,
-                    video_id=job_id,
-                    output_dir=VIDEO_DIR,
-                    progress_callback=_pose_progress,
-                )
-                if result.get("status") == "success":
-                    output_path = Path(result["output_path"])
-                    auto_payload = json.loads(output_path.read_text(encoding="utf-8"))
-                    _update_job(job_id, "processing", POSE_END, session_id=session_id)
-                else:
-                    logger.warning("PosePipeline reported failure for manual job %s: %s", job_id, result)
-            except Exception as exc:
-                logger.warning("PosePipeline unavailable during manual job %s; falling back to manual markers: %s", job_id, exc)
-
-        if auto_payload is None:
-            # Fallback: start from manual payload (still add metadata defaults).
-            auto_payload = {
-                "video_id": job_id,
-                "video_metadata": pose_payload.get("video_metadata", {}),
-                "frames": [],
-            }
-
-        merged_payload = _merge_manual_landmarks(auto_payload, manual_frames, joint_order=joint_order)
-        merged_payload = _mask_disallowed_landmarks(merged_payload, allowed_indices=ALLOWED_LANDMARK_INDICES)
-        if "video_metadata" not in merged_payload:
-            merged_payload["video_metadata"] = pose_payload.get("video_metadata", {})
-
-        pose_dir = VIDEO_DIR / str(job_id)
-        pose_dir.mkdir(parents=True, exist_ok=True)
-        pose_path = pose_dir / "pose_data.json"
-        merged_payload["video_id"] = job_id
-        pose_path.write_text(json.dumps(merged_payload, indent=2), encoding="utf-8")
+        pose_path = VIDEO_DIR / job_id / "pose_data.json"
+        _try_write_json(pose_path, pose_payload)
 
         metrics_pipeline = MetricsPipeline(log=logger)
 
@@ -582,12 +465,13 @@ def _process_manual_job(
 
         metrics_result = metrics_pipeline.compute_metrics(
             pose_payload,
-            output_dir=BIOMECH_DIR / "sessions",
+            output_dir=BIOMECH_DIR / "sessions" / job_id,
             progress_callback=_metrics_progress,
         )
         raw_metrics_path = metrics_result.get("output_path")
-        if isinstance(raw_metrics_path, str) and raw_metrics_path.strip():
-            metrics_path = Path(raw_metrics_path)
+        metrics_path = Path(raw_metrics_path) if raw_metrics_path else None
+        if not metrics_path or not metrics_path.is_file():
+            raise RuntimeError("Analysis did not produce a metrics file.")
 
         _update_job(job_id, "processing", METRICS_END, session_id=session_id)
 
@@ -613,17 +497,12 @@ def _process_manual_job(
                 except Exception as exc:
                     logger.warning("Feedback generation skipped for session %s: %s", session_id, exc)
 
-        if metrics_path is not None and metrics_path.exists():
-            try:
-                relative_metrics_path = str(metrics_path.relative_to(BASE_DIR))
-            except Exception:
-                relative_metrics_path = str(metrics_path)
-        else:
-            relative_metrics_path = None
+        relative_metrics_path = _publish_analysis(job_id, pose_path, metrics_path)
 
         _update_session_biomechanics(
             session_id,
-            user_id=user_id,
+            sessions_file=sessions_file,
+            expected_job_id=job_id,
             patch={
                 "video_id": job_id,
                 "biomechanics_analysis_id": job_id,
@@ -639,7 +518,8 @@ def _process_manual_job(
         try:
             _update_session_biomechanics(
                 session_id,
-                user_id=user_id,
+                sessions_file=sessions_file,
+                expected_job_id=job_id,
                 patch={
                     "video_id": job_id,
                     "biomechanics_analysis_id": job_id,
@@ -652,8 +532,37 @@ def _process_manual_job(
             logger.debug("Failed to persist session biomechanics status for %s", session_id)
 
 
-def register_biomechanics_api(app) -> None:
-    _init_db()
+def register_biomechanics_api(app, *, visible_session=None, workspace_dir=None) -> None:
+
+    if visible_session is not None:
+        session_endpoints = {
+            "get_session_biomechanics", "upload_video", "biomechanics_progress",
+            "biomechanics_manual_landmarks", "biomechanics_rerun", "biomechanics_video",
+            "biomechanics_pose", "biomechanics_confidence_report", "biomechanics_confidence_log",
+        }
+
+        @app.before_request
+        def check_biomechanics_access():
+            if request.endpoint not in session_endpoints | {"set_athlete_style"}:
+                return None
+            user = getattr(g, "user", None)
+            if not user:
+                return jsonify({"error": "Login required"}), 401
+            if request.method == "POST" and user.get("role") == "player":
+                return jsonify({"error": "Coach access required"}), 403
+            if request.endpoint == "set_athlete_style":
+                return None
+            visible = visible_session(request.view_args["session_id"])
+            if visible is None:
+                return jsonify({"error": "Session not found"}), 404
+            owner_id, g.biomechanics_session = visible
+            g.biomechanics_sessions_file = workspace_dir(owner_id) / "sessions.json"
+            return None
+
+    def request_sessions_file(user_id):
+        return getattr(g, "biomechanics_sessions_file", None) or (
+            _webapp_sessions_file(user_id) if user_id else None
+        )
 
     @app.get("/frontend/BiomechanicsViewer.jsx")
     def biomechanics_viewer_frontend():
@@ -695,7 +604,7 @@ def register_biomechanics_api(app) -> None:
     def get_session_biomechanics(session_id: str):
         user = getattr(g, "user", None)
         user_id = str(user.get("id")) if isinstance(user, dict) and user.get("id") else None
-        sessions_file = _webapp_sessions_file(user_id) if user_id else None
+        sessions_file = request_sessions_file(user_id)
         session = storage.get_session_by_id(session_id, sessions_file=sessions_file)
         if session is None:
             return jsonify({"error": "Session not found"}), 404
@@ -780,7 +689,8 @@ def register_biomechanics_api(app) -> None:
         if size > 100 * 1024 * 1024:
             return jsonify({"error": "File too large (max 100MB)."}), 400
 
-        session_dir = VIDEO_DIR / session_id
+        job_id = uuid.uuid4().hex[:16]
+        session_dir = VIDEO_DIR / job_id
         session_dir.mkdir(parents=True, exist_ok=True)
         target = session_dir / "raw.mp4"
         try:
@@ -797,45 +707,52 @@ def register_biomechanics_api(app) -> None:
                 pass
             return jsonify({"error": "File could not be saved."}), 500
 
-        job_id = uuid.uuid4().hex[:16]
+        video_artifact = f"videos/{job_id}/raw.mp4"
+        artifacts.save(video_artifact, target)
         _set_job(job_id, session_id, "queued", 0.0)
 
         user = getattr(g, "user", None)
         user_id = str(user.get("id")) if isinstance(user, dict) and user.get("id") else None
+        sessions_file = request_sessions_file(user_id)
         manual_mode_raw = request.args.get("mode") or request.form.get("mode") or request.args.get("manual")
         manual_mode = str(manual_mode_raw or "").strip().lower() in {"1", "true", "yes", "manual", "manual_markers"}
 
         biomech_status = "manual_pending" if manual_mode else "pending"
 
-        if user_id:
-            try:
-                _update_session_biomechanics(
-                    session_id,
-                    user_id=user_id,
-                    patch={
-                        "video_id": job_id,
-                        "biomechanics_analysis_id": job_id,
-                        "biomechanics_status": biomech_status,
-                        "biomechanics_timestamp": None,
-                        "biomechanics_result_path": None,
-                    },
-                )
-            except Exception:
-                logger.debug("Failed to mark session %s biomechanics as pending.", session_id)
+        _update_session_biomechanics(
+            session_id,
+            sessions_file=sessions_file,
+            patch={
+                "video_artifact": video_artifact,
+                "video_id": job_id,
+                "biomechanics_analysis_id": job_id,
+                "biomechanics_status": biomech_status,
+                "biomechanics_timestamp": None,
+                "biomechanics_result_path": None,
+            },
+        )
 
         if manual_mode:
             _update_job(job_id, "manual_pending", 0.0, session_id=session_id)
+            video_metadata = {}
+            try:
+                from javelin_tracker.biomechanics.utils.video import validate_video_readable
+
+                video_metadata = validate_video_readable(target)
+            except (ImportError, RuntimeError, ValueError, OSError):
+                pass
             return jsonify(
                 {
                     "status": "manual_pending",
                     "video_id": job_id,
                     "session_id": session_id,
                     "message": "Upload received. Awaiting manual landmarks.",
+                    "video_metadata": video_metadata,
                 }
             )
 
-        if user_id:
-            EXECUTOR.submit(_process_video_job, job_id, session_id, target, user_id)
+        if sessions_file is not None:
+            EXECUTOR.submit(_process_video_job, job_id, session_id, target, sessions_file)
         else:
             EXECUTOR.submit(_process_video_job, job_id, session_id, target)
 
@@ -851,10 +768,15 @@ def register_biomechanics_api(app) -> None:
     @app.get("/api/sessions/<session_id>/biomechanics/progress")
     def biomechanics_progress(session_id: str):
         job_id = request.args.get("video_id") or request.args.get("job_id")
+        session = getattr(g, "biomechanics_session", None)
+        if job_id and session is not None and job_id not in {
+            str(session.get("biomechanics_analysis_id") or ""), str(session.get("video_id") or "")
+        }:
+            return jsonify({"error": "Job not found"}), 404
         if not job_id:
             user = getattr(g, "user", None)
             user_id = str(user.get("id")) if isinstance(user, dict) and user.get("id") else None
-            sessions_file = _webapp_sessions_file(user_id) if user_id else None
+            sessions_file = request_sessions_file(user_id)
             session = storage.get_session_by_id(session_id, sessions_file=sessions_file)
             if session is None:
                 return jsonify({"error": "Session not found"}), 404
@@ -886,7 +808,7 @@ def register_biomechanics_api(app) -> None:
         if not user_id:
             return jsonify({"error": "Login required"}), 400
 
-        sessions_file = _webapp_sessions_file(user_id)
+        sessions_file = request_sessions_file(user_id)
         session = storage.get_session_by_id(session_id, sessions_file=sessions_file)
         if session is None:
             return jsonify({"error": "Session not found"}), 404
@@ -897,15 +819,27 @@ def register_biomechanics_api(app) -> None:
             return jsonify({"error": "frames array is required"}), 400
 
         video_meta = payload.get("video_metadata") or {}
-        width = float(video_meta.get("width") or 0) if video_meta else 0.0
-        height = float(video_meta.get("height") or 0) if video_meta else 0.0
-        fps = float(video_meta.get("fps") or 30.0)
-
-        sanitized_frames: list[dict] = []
+        try:
+            width = float(video_meta.get("width") or 0)
+            height = float(video_meta.get("height") or 0)
+            fps = float(video_meta.get("fps") or 30.0)
+        except (AttributeError, TypeError, ValueError):
+            return jsonify({"error": "Video dimensions and frame rate must be numeric."}), 400
+        if not all(math.isfinite(value) for value in (width, height, fps)) or fps <= 0:
+            return jsonify({"error": "Video dimensions and frame rate must be valid."}), 400
+        joint_order_raw = payload.get("manual_joint_order")
+        if not isinstance(joint_order_raw, list) or not all(
+            isinstance(joint, str) and joint in JOINT_TO_LANDMARKS for joint in joint_order_raw
+        ):
+            joint_order_raw = MANUAL_JOINTS
+        joint_order = tuple(joint_order_raw) or MANUAL_JOINTS
+        sanitized_frames: dict[int, dict] = {}
         for frame in frames_raw:
             if not isinstance(frame, dict):
                 continue
-            landmarks = _coerce_manual_landmarks(frame.get("landmarks"))
+            landmarks = _coerce_manual_landmarks(frame.get("landmarks"), joint_order=joint_order)
+            if not any(point[3] > 0 for point in landmarks):
+                continue
             ts_ms = frame.get("timestamp_ms")
             frame_idx = frame.get("frame_idx")
             try:
@@ -916,16 +850,15 @@ def register_biomechanics_api(app) -> None:
                 frame_idx = int(frame_idx) if frame_idx is not None else None
             except Exception:
                 frame_idx = None
-            sanitized_frames.append(
-                {
-                    "frame_idx": frame_idx if frame_idx is not None else len(sanitized_frames),
-                    "timestamp_ms": ts_ms,
-                    "landmarks": landmarks,
-                    "pose_present": True,
-                    "valid": True,
-                    "landmarks_sane": True,
-                }
-            )
+            frame_idx = frame_idx if frame_idx is not None and frame_idx >= 0 else len(sanitized_frames)
+            sanitized_frames[frame_idx] = {
+                "frame_idx": frame_idx,
+                "timestamp_ms": ts_ms if ts_ms is not None and math.isfinite(ts_ms) else frame_idx * 1000 / fps,
+                "landmarks": landmarks,
+                "pose_present": True,
+                "valid": True,
+                "landmarks_sane": True,
+            }
 
         if not sanitized_frames:
             return jsonify({"error": "No usable frames provided"}), 400
@@ -935,16 +868,16 @@ def register_biomechanics_api(app) -> None:
 
         pose_payload = {
             "video_id": job_id,
+            "session_id": session_id,
             "video_metadata": {
                 "width": width,
                 "height": height,
                 "fps": fps,
             },
-            "frames": sanitized_frames,
+            "frames": [sanitized_frames[index] for index in sorted(sanitized_frames)],
             "landmark_space": "pixel_normalized",
+            "allowed_landmarks": list(ALLOWED_LANDMARK_INDICES),
         }
-
-        EXECUTOR.submit(_process_manual_job, job_id, session_id, pose_payload, user_id)
 
         storage.update_session_by_id(
             session_id,
@@ -957,6 +890,7 @@ def register_biomechanics_api(app) -> None:
             },
             sessions_file=sessions_file,
         )
+        EXECUTOR.submit(_process_manual_job, job_id, session_id, pose_payload, sessions_file)
 
         return jsonify({"status": "processing", "job_id": job_id, "session_id": session_id}), 202
 
@@ -967,40 +901,14 @@ def register_biomechanics_api(app) -> None:
         if not user_id:
             return jsonify({"error": "Login required"}), 400
 
-        sessions_file = _webapp_sessions_file(user_id)
+        sessions_file = request_sessions_file(user_id)
         session = storage.get_session_by_id(session_id, sessions_file=sessions_file)
         if session is None:
             return jsonify({"error": "Session not found"}), 404
 
-        raw_video = VIDEO_DIR / session_id / "raw.mp4"
-        if not raw_video.exists():
+        raw_video = _video_source(session, session_id)
+        if raw_video is None:
             return jsonify({"error": "No uploaded video found for session"}), 404
-
-        # Delete cached results (metrics + derived artifacts).
-        metrics_dir = BIOMECH_DIR / "sessions" / session_id
-        if metrics_dir.exists():
-            shutil.rmtree(metrics_dir, ignore_errors=True)
-
-        existing_metrics_path = session.get("biomechanics_result_path")
-        if isinstance(existing_metrics_path, str) and existing_metrics_path.strip():
-            try:
-                candidate = Path(existing_metrics_path.strip())
-                if not candidate.is_absolute():
-                    candidate = BASE_DIR / candidate
-                if candidate.exists():
-                    shutil.rmtree(candidate.parent, ignore_errors=True)
-            except Exception:
-                logger.debug("Failed to remove cached metrics path for session %s", session_id)
-
-        # Delete old pose output dir (best-effort).
-        prior_job_id = session.get("biomechanics_analysis_id") or session.get("video_id")
-        if prior_job_id:
-            try:
-                prior_dir = VIDEO_DIR / str(prior_job_id)
-                if prior_dir.exists() and prior_dir.is_dir():
-                    shutil.rmtree(prior_dir, ignore_errors=True)
-            except Exception:
-                logger.debug("Failed to remove cached pose output for session %s", session_id)
 
         job_id = uuid.uuid4().hex[:16]
         _set_job(job_id, session_id, "queued", 0.0)
@@ -1016,13 +924,19 @@ def register_biomechanics_api(app) -> None:
             sessions_file=sessions_file,
         )
 
-        EXECUTOR.submit(_process_video_job, job_id, session_id, raw_video, user_id)
+        EXECUTOR.submit(_process_video_job, job_id, session_id, raw_video, sessions_file)
         return jsonify({"status": "processing", "session_id": session_id, "video_id": job_id}), 202
 
     @app.get("/api/sessions/<session_id>/biomechanics/video")
     def biomechanics_video(session_id: str):
-        video_path = VIDEO_DIR / session_id / "raw.mp4"
-        if not video_path.exists():
+        session = getattr(g, "biomechanics_session", None)
+        if session is None:
+            user = getattr(g, "user", None)
+            session = storage.get_session_by_id(
+                session_id, sessions_file=request_sessions_file(user.get("id") if user else None)
+            ) or {}
+        video_path = _video_source(session, session_id)
+        if video_path is None:
             return jsonify({"error": "Video not found"}), 404
         return send_file(video_path, mimetype="video/mp4", conditional=True)
 
@@ -1030,7 +944,7 @@ def register_biomechanics_api(app) -> None:
     def biomechanics_pose(session_id: str):
         user = getattr(g, "user", None)
         user_id = str(user.get("id")) if isinstance(user, dict) and user.get("id") else None
-        sessions_file = _webapp_sessions_file(user_id) if user_id else None
+        sessions_file = request_sessions_file(user_id)
         session = storage.get_session_by_id(session_id, sessions_file=sessions_file)
         if session is None:
             return jsonify({"error": "Session not found"}), 404
@@ -1040,7 +954,7 @@ def register_biomechanics_api(app) -> None:
             return jsonify({"error": "No biomechanics job found for session"}), 404
 
         pose_path = VIDEO_DIR / str(job_id) / "pose_data.json"
-        if not pose_path.exists():
+        if not _restore_analysis(session, pose_path):
             return jsonify({"error": "Pose data not found"}), 404
 
         stride_raw = request.args.get("stride", "1")
@@ -1126,7 +1040,7 @@ def register_biomechanics_api(app) -> None:
     def biomechanics_confidence_report(session_id: str):
         user = getattr(g, "user", None)
         user_id = str(user.get("id")) if isinstance(user, dict) and user.get("id") else None
-        sessions_file = _webapp_sessions_file(user_id) if user_id else None
+        sessions_file = request_sessions_file(user_id)
         session = storage.get_session_by_id(session_id, sessions_file=sessions_file)
         if session is None:
             return jsonify({"error": "Session not found"}), 404
@@ -1136,7 +1050,7 @@ def register_biomechanics_api(app) -> None:
             return jsonify({"error": "No biomechanics job found for session"}), 404
 
         report_path = VIDEO_DIR / str(job_id) / "confidence_report.json"
-        if not report_path.exists():
+        if not _restore_analysis(session, report_path):
             return jsonify({"error": "Confidence report not found"}), 404
 
         try:
@@ -1151,7 +1065,7 @@ def register_biomechanics_api(app) -> None:
     def biomechanics_confidence_log(session_id: str):
         user = getattr(g, "user", None)
         user_id = str(user.get("id")) if isinstance(user, dict) and user.get("id") else None
-        sessions_file = _webapp_sessions_file(user_id) if user_id else None
+        sessions_file = request_sessions_file(user_id)
         session = storage.get_session_by_id(session_id, sessions_file=sessions_file)
         if session is None:
             return jsonify({"error": "Session not found"}), 404
@@ -1161,7 +1075,7 @@ def register_biomechanics_api(app) -> None:
             return jsonify({"error": "No biomechanics job found for session"}), 404
 
         log_path = VIDEO_DIR / str(job_id) / "confidence_log.jsonl"
-        if not log_path.exists():
+        if not _restore_analysis(session, log_path):
             return jsonify({"error": "Confidence log not found"}), 404
 
         return send_file(log_path, mimetype="application/x-ndjson", conditional=True)
@@ -1201,19 +1115,14 @@ def register_biomechanics_api(app) -> None:
         if not athlete_name:
             return jsonify({"error": "athlete is required"}), 400
 
-        with storage.open_database() as conn:
-            row = conn.execute(
-                "SELECT id, name FROM Athletes WHERE lower(name) = lower(?) LIMIT 1",
-                (athlete_name,),
-            ).fetchone()
-            if not row:
-                return jsonify({"error": "Athlete not found"}), 404
-            athlete_id, canonical_name = int(row[0]), str(row[1])
-            conn.execute(
-                "UPDATE Athletes SET throwing_style = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (style_text, athlete_id),
-            )
-            conn.commit()
+        row = next(
+            (item for item in storage.records("athletes") if item["name"].casefold() == athlete_name.casefold()),
+            None,
+        )
+        if row is None:
+            return jsonify({"error": "Athlete not found"}), 404
+        athlete_id, canonical_name = row["id"], row["name"]
+        storage.update_record("athletes", athlete_id, {"throwing_style": style_text, "updated_at": _now_iso()})
 
         logger.info("Set throwing_style=%s for athlete=%s (%s)", style_text, canonical_name, athlete_id)
         return jsonify({"athlete_id": athlete_id, "athlete": canonical_name, "throwing_style": style_text}), 200

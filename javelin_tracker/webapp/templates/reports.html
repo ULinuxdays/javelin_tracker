@@ -5,18 +5,14 @@
   <header class="panel-header">
     <div>
       <h3>Reports</h3>
-      <p class="muted">Snapshot exports with filters for athlete, event, and date windows. Share with head coach, sport science, or compliance.</p>
-      <p class="muted small">Acute load uses the last {{ acute_days if acute_days else 7 }} days before week ending; chronic load uses {{ chronic_days if chronic_days else 28 }}-day average.</p>
+      <p class="muted">Weekly PDF reports use saved sessions for the selected athlete and dates.</p>
     </div>
     <div class="chip-row">
       <a class="btn btn-ghost" href="{{ url_for('metrics_help') }}">How we calculate this</a>
-      <button class="btn btn-soft" id="refreshCliSummary">Refresh CLI summary</button>
+      <button class="btn btn-soft" id="refreshCliSummary">Refresh session summary</button>
     </div>
   </header>
-  {% if dashboard_onboarding and dashboard_onboarding.demo_data_active %}
-  <div class="panel-note muted small">Demo data is shown so you can preview reports. It will disappear once you generate reports from your own sessions.</div>
-  {% endif %}
-  <pre id="cliSummaryText" class="code-block">Loading CLI summary…</pre>
+  <pre id="cliSummaryText" class="code-block">Loading session totals…</pre>
 </section>
 
 <section class="panel">
@@ -29,26 +25,23 @@
   <div class="subpanel report-card">
     <div>
       <p class="panel-label">Last generated report</p>
-      <p class="muted small" id="reportRecipient">No reports yet.</p>
+      <p class="muted small" id="reportRecipient">Generate a report to download it here.</p>
       <p class="muted small" id="reportTimestamp"></p>
     </div>
-    <div class="chip-row">
-      <button type="button" class="btn btn-soft" id="reportDownload">Download again</button>
-      <button type="button" class="btn btn-ghost" id="reportEmail">Email</button>
-    </div>
+    <ul id="reportDownloads" class="quickstart-list"></ul>
   </div>
   <form id="weeklyReportForm" class="stack-form">
     <div class="form-grid">
       <label>
         <span>Athlete</span>
-        <select name="athlete" data-athlete-select>
+        <select name="athlete" data-athlete-select required>
           <option value="">Select athlete</option>
         </select>
       </label>
       <label>
         <span>Team (optional)</span>
-        <select name="team" data-team-select>
-          <option value="">All teams</option>
+        <select name="team" data-team-select="optional">
+          <option value="all">All teams</option>
         </select>
       </label>
       <label>
@@ -60,10 +53,6 @@
         <input type="date" name="week_ending" />
       </label>
       <label>
-        <span>Team (optional)</span>
-        <input type="text" name="team" placeholder="Team name" />
-      </label>
-      <label>
         <span>School / Program (optional)</span>
         <input type="text" name="school" placeholder="Program name" />
       </label>
@@ -72,7 +61,6 @@
       <button type="submit" class="btn btn-primary">Generate PDF</button>
     </div>
   </form>
-  <div class="form-status" id="weeklyReportStatus">Ready — log at least one session this week to export.</div>
-  <div class="panel-note muted small">No reports yet? Generate your first weekly PDF to share with staff.</div>
+  <div class="form-status" id="weeklyReportStatus" role="status"></div>
 </section>
 {% endblock %}

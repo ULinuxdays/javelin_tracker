@@ -1,0 +1,54 @@
+{% extends "app_base.html" %}
+
+{% block topbar_description %}
+<p>Review your throwing sessions and strength sets.</p>
+{% endblock %}
+
+{% block content %}
+<section class="panel">
+  <header class="panel-header"><h2>Throwing sessions</h2></header>
+  {% if sessions %}
+  <div class="table-wrapper">
+    <table class="data-table" data-mobile-cards="true">
+      <thead><tr><th scope="col">Date</th><th scope="col">Event</th><th scope="col">Best</th><th scope="col">Throws</th></tr></thead>
+      <tbody>
+        {% for session in sessions %}
+        <tr>
+          <td data-label="Date">{% if session.id %}<a href="{{ url_for('session_detail_page', session_id=session.id) }}">{{ session.date }}</a>{% else %}{{ session.date }}{% endif %}</td>
+          <td data-label="Event">{{ session.event }}</td>
+          <td data-label="Best">{{ '%.2f m'|format(session.best|float) if session.best is not none else '—' }}</td>
+          <td data-label="Throws">{{ (session.throws or [])|length }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No throwing sessions to show yet.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <header class="panel-header"><h2>Strength sets</h2></header>
+  {% if strength_logs %}
+  <div class="table-wrapper">
+    <table class="data-table" data-mobile-cards="true">
+      <thead><tr><th scope="col">Date</th><th scope="col">Exercise</th><th scope="col">Load</th><th scope="col">Reps</th><th scope="col">Notes</th></tr></thead>
+      <tbody>
+        {% for log in strength_logs %}
+        <tr>
+          <td data-label="Date">{{ log.date }}</td>
+          <td data-label="Exercise">{{ log.exercise }}</td>
+          <td data-label="Load">{{ '%.1f kg'|format(log.load_kg) }}</td>
+          <td data-label="Reps">{{ log.reps }}</td>
+          <td data-label="Notes">{{ log.notes or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No strength sets to show yet.</p>
+  {% endif %}
+</section>
+{% endblock %}

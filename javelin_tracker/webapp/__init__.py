@@ -3,47 +3,44 @@ from __future__ import annotations
 import json
 import csv
 import logging
-import sqlite3
 import os
+import secrets
 import uuid
-from datetime import datetime, date, timedelta
+from datetime import datetime, date
 from functools import wraps
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Iterable
-from collections import defaultdict
+from urllib.parse import quote
 from datetime import timedelta as datetime_timedelta
 
+from dotenv import load_dotenv
 from flask import (
     Flask,
     abort,
+    flash,
     g,
     jsonify,
     redirect,
     render_template,
     request,
+    send_from_directory,
     session as flask_session,
     url_for,
 )
-from werkzeug.security import check_password_hash, generate_password_hash
-
-from .. import services, storage
+from .. import artifacts, firebase_auth, firestore, services, storage
 from ..reports import generate_weekly_report
 from ..constants import DEFAULT_ATHLETE_PLACEHOLDER
-from ..env import LEGACY_PREFIX, PRIMARY_PREFIX
-from ..models import DEFAULT_EVENT
+from ..models import DEFAULT_EVENT, lookup_benchmark_value
+from . import coaching
 from .routes_biomechanics import register_biomechanics_api
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 WEBAPP_DATA = BASE_DIR / "data" / "webapp"
-USERS_FILE = WEBAPP_DATA / "users.json"
-
-
-FAILED_LOGINS: dict[str, list[datetime]] = defaultdict(list)
-MAX_FAILED_ATTEMPTS = 5
-FAILED_WINDOW_MINUTES = 10
 
 
 def create_app() -> Flask:
+    load_dotenv(BASE_DIR / ".env", override=False)
     WEBAPP_DATA.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
     app = Flask(
@@ -61,29 +58,29 @@ def create_app() -> Flask:
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=os.environ.get("SESSION_COOKIE_SECURE", "0") == "1",
+        PERMANENT_SESSION_LIFETIME=datetime_timedelta(hours=8),
+        SESSION_REFRESH_EACH_REQUEST=False,
         PREFERRED_URL_SCHEME="https" if os.environ.get("FORCE_HTTPS", "0") == "1" else "http",
     )
 
     @app.before_request
     def load_user() -> None:
-        user_id = flask_session.get("user_id")
-        g.user = None
-        if user_id:
-            g.user = _get_user_by_id(user_id)
-            if g.user:
-                # Ensure every request is scoped to the active user's datastore
-                _set_user_env(user_id)
-            _ensure_default_team(user_id)
+        user_id = flask_session.get("user_id") if flask_session.get("auth_provider") == "firebase" else None
+        g.user = _get_user_by_id(user_id) if user_id else None
+        if g.user and not _is_player():
+            g.workspace = storage.workspace(_workspace_dir(g.user["id"]))
+            g.workspace.__enter__()
 
-    @app.context_processor
-    def inject_onboarding():
-        onboarding = None
-        try:
-            if getattr(g, "user", None):
-                onboarding = _compute_onboarding_progress(g.user["id"])
-        except Exception:
-            onboarding = None
-        return {"dashboard_onboarding": onboarding}
+    @app.teardown_request
+    def reset_workspace(_error) -> None:
+        workspace = g.pop("workspace", None)
+        if workspace is not None:
+            workspace.__exit__(None, None, None)
+
+    @app.errorhandler(firestore.FirestoreError)
+    def firebase_unavailable(error):
+        app.logger.warning("Firestore unavailable (%s)", error.code)
+        return jsonify({"error": str(error)}), 503
 
     register_routes(app)
     register_api(app)
@@ -115,6 +112,49 @@ def require_role(*roles: str):
     return decorator
 
 
+def coach_required(view):
+    @login_required
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if _is_player():
+            abort(403)
+        return view(*args, **kwargs)
+
+    return wrapped
+
+
+def _is_player() -> bool:
+    return bool(g.user and g.user.get("role") == "player")
+
+
+def _workspace_dir(user_id: str) -> Path:
+    return WEBAPP_DATA / "userspace" / user_id
+
+
+def _coaching_token() -> str:
+    token = flask_session.get("coaching_csrf")
+    if not token:
+        token = flask_session["coaching_csrf"] = secrets.token_urlsafe(32)
+    return token
+
+
+def _check_coaching_token() -> None:
+    token = flask_session.get("coaching_csrf")
+    if not token or not secrets.compare_digest(token.encode(), request.form.get("csrf_token", "").encode()):
+        abort(400, description="Reload the page before submitting this form.")
+
+
+def _coach_profile(account: dict[str, Any], saved: dict[str, Any] | None) -> dict[str, Any]:
+    details = {field: saved.get(field, "") if saved is not None else "" for field in coaching.PROFILE_LIMITS}
+    return {
+        **details,
+        "coach_id": account["id"],
+        "display_name": details["display_name"] or account["name"],
+        "contact_email_uri": f"mailto:{quote(details['contact_email'], safe='@')}",
+        "accepting_requests": bool(saved["accepting_requests"]) if saved is not None else True,
+    }
+
+
 def register_routes(app: Flask) -> None:
     @app.route("/")
     def index():
@@ -131,41 +171,52 @@ def register_routes(app: Flask) -> None:
     @app.route("/login", methods=["GET", "POST"])
     def login():
         error = None
+        account_type = request.form.get("account_type", request.args.get("account_type", ""))
         if request.method == "POST":
             email = (request.form.get("email") or "").strip().lower()
             password = request.form.get("password") or ""
-            remote_addr = request.remote_addr or "unknown"
-            if _is_rate_limited(remote_addr):
-                error = "Too many attempts. Try again in a few minutes."
-                return render_template("login.html", error=error, page_slug="login"), 429
-            user = _get_user_by_email(email)
-            if not user or not check_password_hash(user["password_hash"], password):
-                error = "Invalid email or password."
-                _record_failed_login(remote_addr)
-            else:
-                _clear_failed_login(remote_addr)
-                flask_session["user_id"] = user["id"]
-                return redirect(url_for("dashboard"))
-        return render_template("login.html", error=error, page_slug="login")
+            try:
+                identity = firebase_auth.sign_in(email, password)
+                user = _get_user_by_id(identity["id"])
+                user_type = "player" if user and user.get("role") == "player" else "coach"
+                if user is None:
+                    error = "Create your KinemathX profile using the same email and password on the registration page."
+                elif account_type not in ("", user_type):
+                    error = "Check your account type, email, and password."
+                else:
+                    return _start_user_session(user["id"])
+            except firebase_auth.AccountError as exc:
+                error = str(exc)
+        return render_template("login.html", error=error, account_type=account_type, page_slug="login")
 
     @app.route("/register", methods=["GET", "POST"])
     def register():
         error = None
+        account_type = request.form.get("account_type", request.args.get("account_type", "coach"))
         if request.method == "POST":
-            name = (request.form.get("name") or "").strip() or "Coach"
+            name = (request.form.get("name") or "").strip()
             email = (request.form.get("email") or "").strip().lower()
             password = request.form.get("password") or ""
-            if not email or not password:
+            if account_type not in ("coach", "player"):
+                error = "Choose a coach or player account."
+            elif len(name) > 120 or (not name and account_type == "player"):
+                error = "Enter a name of 120 characters or fewer."
+            elif not email or len(email) > 254 or not password:
                 error = "Email and password are required."
             elif len(password) < 8:
                 error = "Use a password with at least 8 characters."
-            elif _get_user_by_email(email):
-                error = "Account already exists for that email."
             else:
-                user = _create_user(name=name, email=email, password=password)
-                flask_session["user_id"] = user["id"]
-                return redirect(url_for("dashboard"))
-        return render_template("register.html", error=error, page_slug="register")
+                try:
+                    # Confirm server access before creating an identity in Firebase Auth.
+                    firestore.get_store().get(_email_index(email))
+                    identity = _registration_identity(email, password)
+                    user = _create_user(identity=identity, name=name or "Coach", account_type=account_type)
+                    if user is not None:
+                        return _start_user_session(user["id"])
+                    error = "Account already exists for that email."
+                except firebase_auth.AccountError as exc:
+                    error = str(exc)
+        return render_template("register.html", error=error, account_type=account_type, page_slug="register")
 
     @app.post("/logout")
     def auth_logout():
@@ -175,34 +226,37 @@ def register_routes(app: Flask) -> None:
     @app.route("/dashboard")
     @login_required
     def dashboard():
-        demo_seeded = _maybe_seed_demo_data(g.user["id"])
-        onboarding = _compute_onboarding_progress(g.user["id"])
+        if _is_player():
+            connection = _player_request()
+            account = _get_user_by_id(connection["coach_id"]) if connection else None
+            coach = _coach_profile(account, coaching.coach_profile(account["id"])) if account else None
+            profile = _player_profile()
+            return render_template(
+                "player_dashboard.html", page_slug="dashboard", page_title="Player dashboard",
+                connection=connection, coach=coach, csrf_token=_coaching_token(),
+                profile=profile, analyses=_player_analyses(limit=3) if profile else [],
+            )
         return render_template(
             "dashboard.html",
             page_slug="dashboard",
-            demo_seeded=demo_seeded,
-            dashboard_onboarding=onboarding,
-            acute_days=7,
-            chronic_days=28,
         )
 
     @app.route("/sessions")
-    @login_required
+    @coach_required
     def sessions_page():
         return render_template("sessions.html", page_slug="sessions")
 
     @app.route("/sessions/<session_id>")
     @login_required
     def session_detail_page(session_id: str):
-        sessions = _load_sessions(g.user["id"])
-        record = next((row for row in sessions if str(row.get("id")) == str(session_id)), None)
-        if not record:
+        visible = _visible_session(session_id)
+        if visible is None:
             abort(404)
-        sessions_file = WEBAPP_DATA / "userspace" / g.user["id"] / "sessions.json"
-        biomechanics = storage.get_session_biomechanics(session_id, sessions_file=sessions_file) or {}
+        _, record = visible
+        biomechanics = storage.read_session_biomechanics(record)
         return render_template(
             "session_detail.html",
-            page_slug="sessions",
+            page_slug="player_logs" if _is_player() else "sessions",
             page_title="Session details",
             session_record=record,
             biomechanics=biomechanics,
@@ -211,42 +265,207 @@ def register_routes(app: Flask) -> None:
     @app.route("/logs")
     @login_required
     def logs_page():
+        if _is_player():
+            connection = _player_request()
+            profile = _player_profile()
+            return render_template(
+                "player_logs.html", page_slug="player_logs", page_title="My training logs",
+                sessions=sorted(_visible_sessions(), key=lambda row: row.get("date") or "", reverse=True),
+                strength_logs=_load_strength_logs(connection["coach_id"], athlete_id=profile["id"]) if profile else [],
+            )
         return render_template("logs.html", page_slug="logs")
 
-    @app.route("/biomechanics")
+    @app.get("/player/performance")
     @login_required
+    def player_performance():
+        if not _is_player():
+            abort(403)
+        profile = _player_profile()
+        return render_template(
+            "player_performance.html", page_slug="player_performance", page_title="Performance analysis",
+            profile=profile, analyses=_player_analyses() if profile else [],
+        )
+
+    @app.get("/coaches")
+    @login_required
+    def coach_directory():
+        if not _is_player():
+            abort(403)
+        query = request.args.get("q", "").strip()[:160]
+        search = query.casefold()
+        profiles = coaching.coach_profiles()
+        coaches = []
+        for account in _load_users():
+            if account.get("role") == "player":
+                continue
+            profile = _coach_profile(account, profiles.get(account["id"]))
+            if profile["accepting_requests"] and any(
+                search in profile[field].casefold()
+                for field in ("display_name", "organization", "location", "specialties")
+            ):
+                coaches.append(profile)
+        coaches.sort(key=lambda profile: profile["display_name"].casefold())
+        return render_template(
+            "coach_directory.html", page_slug="coach_directory", page_title="Find a coach",
+            coaches=coaches, connection=_player_request(), query=query,
+        )
+
+    @app.get("/coaches/<coach_id>")
+    @login_required
+    def view_coach_profile(coach_id: str):
+        account = _get_user_by_id(coach_id)
+        if account is None or account.get("role") == "player":
+            abort(404)
+        profile = _coach_profile(account, coaching.coach_profile(coach_id))
+        connection = _player_request() if _is_player() else None
+        own_profile = g.user["id"] == coach_id
+        active_connection = connection and connection["status"] in ("pending", "approved")
+        linked_coach = bool(active_connection and connection["coach_id"] == coach_id)
+        if not own_profile and (not _is_player() or not (profile["accepting_requests"] or linked_coach)):
+            abort(404)
+        return render_template(
+            "coach_profile.html", page_slug="coach_profile" if own_profile else "coach_directory",
+            page_title=profile["display_name"], profile=profile, own_profile=own_profile,
+            connection=connection if active_connection else None, linked_coach=linked_coach,
+            csrf_token=_coaching_token(),
+        )
+
+    @app.route("/coach/profile", methods=["GET", "POST"])
+    @coach_required
+    def edit_coach_profile():
+        coach_id = g.user["id"]
+        profile = _coach_profile(g.user, coaching.coach_profile(coach_id))
+        errors = {}
+        if request.method == "POST":
+            _check_coaching_token()
+            for field, limit in coaching.PROFILE_LIMITS.items():
+                value = request.form.get(field, "").strip()
+                profile[field] = value
+                if len(value) > limit:
+                    errors[field] = f"Use {limit} characters or fewer."
+            if not profile["display_name"]:
+                errors["display_name"] = "Enter the name players should see."
+            contact_email = profile["contact_email"]
+            if (
+                contact_email
+                and "contact_email" not in errors
+                and not coaching.CONTACT_EMAIL_PATTERN.fullmatch(contact_email)
+            ):
+                errors["contact_email"] = "Enter a valid email address."
+            profile["accepting_requests"] = request.form.get("accepting_requests") == "1"
+            if not errors:
+                coaching.save_coach_profile(profile)
+                flash("Coach profile updated.", "success")
+                return redirect(url_for("edit_coach_profile"))
+        return render_template(
+            "edit_coach_profile.html", page_slug="coach_profile", page_title="Edit coach profile",
+            profile=profile, errors=errors, limits=coaching.PROFILE_LIMITS, csrf_token=_coaching_token(),
+        ), 422 if errors else 200
+
+    @app.post("/player/coach-request")
+    @login_required
+    def request_coach():
+        if not _is_player():
+            abort(403)
+        _check_coaching_token()
+        coach_id = request.form.get("coach_id", "").strip()
+        email = request.form.get("coach_email", "").strip().lower()
+        coach = _get_user_by_id(coach_id) if coach_id else _get_user_by_email(email)
+        if not coach or coach["role"] == "player":
+            flash("Choose a coach from the directory." if coach_id else "Enter the email address your coach uses for KinemathX.", "error")
+        else:
+            try:
+                coaching.send_request(g.user["id"], coach["id"])
+                profile = _coach_profile(coach, coaching.coach_profile(coach["id"]))
+                flash(f"Request sent to {profile['display_name']}.", "success")
+                if coach_id:
+                    return redirect(url_for("view_coach_profile", coach_id=coach_id))
+            except coaching.CoachingError as exc:
+                flash(str(exc), "error")
+        return redirect(url_for("coach_directory" if coach_id else "dashboard"))
+
+    @app.post("/player/coach-request/<int:request_id>/cancel")
+    @login_required
+    def cancel_coach_request(request_id: int):
+        if not _is_player():
+            abort(403)
+        _check_coaching_token()
+        try:
+            coaching.cancel_request(g.user["id"], request_id)
+            flash("Request cancelled.", "success")
+        except coaching.CoachingError as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("dashboard"))
+
+    @app.get("/coach/player-requests")
+    @coach_required
+    def player_requests():
+        records = coaching.coach_requests(g.user["id"])
+        roster = _list_athletes(g.user["id"])
+        athletes = {row["id"]: row for row in roster}
+        linked_ids = {row["athlete_id"] for row in records if row["status"] == "approved"}
+        users = {user["id"]: user for user in _load_users()}
+        return render_template(
+            "player_requests.html", page_slug="player_requests",
+            invitations=[(row, users.get(row["player_id"])) for row in records if row["status"] == "pending"],
+            connected=[(row, users.get(row["player_id"]), athletes.get(row["athlete_id"])) for row in records if row["status"] == "approved"],
+            available_profiles=[row for row in roster if row["id"] not in linked_ids],
+            csrf_token=_coaching_token(),
+        )
+
+    @app.post("/coach/player-requests/<int:request_id>")
+    @coach_required
+    def review_player_request(request_id: int):
+        _check_coaching_token()
+        decision = request.form.get("decision")
+        if decision not in ("approve", "decline"):
+            abort(400)
+        try:
+            if decision == "approve":
+                _sync_athletes_from_sessions(g.user["id"])
+            coaching.review_request(
+                g.user["id"], request_id, decision,
+                request.form.get("profile", ""), request.form.get("roster_name", "").strip(),
+            )
+            flash("Player added to your roster." if decision == "approve" else "Request declined.", "success")
+        except coaching.CoachingError as exc:
+            flash(str(exc), "error")
+        return redirect(url_for("player_requests"))
+
+    @app.route("/biomechanics")
+    @coach_required
     def biomechanics_page():
         return render_template("biomechanics.html", page_slug="biomechanics", page_title="Biomechanics")
 
     @app.route("/analytics")
-    @login_required
+    @coach_required
     def analytics_page():
-        return render_template("analytics.html", page_slug="analytics", acute_days=7, chronic_days=28)
+        return render_template("analytics.html", page_slug="analytics")
 
     @app.route("/throwai")
-    @login_required
+    @coach_required
     def training_page():
-        return render_template("throwai.html", page_slug="throwai")
+        return render_template("throwai.html", page_slug="throwai", page_title="Forecasts")
 
     @app.route("/weight-room")
-    @login_required
+    @coach_required
     def weight_room_page():
         return render_template("weight_room.html", page_slug="weightroom")
 
     @app.route("/reports")
-    @login_required
+    @coach_required
     def reports_page():
-        return render_template("reports.html", page_slug="reports", acute_days=7, chronic_days=28)
+        return render_template("reports.html", page_slug="reports")
 
     @app.route("/athletes")
-    @login_required
+    @coach_required
     def athletes_page():
         return render_template("athletes.html", page_slug="athletes")
 
     @app.route("/help/metrics")
     @login_required
     def metrics_help():
-        return render_template("metrics_explainer.html", page_slug="metrics_help", page_title="Load & readiness")
+        return render_template("metrics_explainer.html", page_slug="metrics_help", page_title="Training metrics")
 
     @app.route("/quickstart")
     @login_required
@@ -263,22 +482,28 @@ def register_routes(app: Flask) -> None:
 
 
 def register_api(app: Flask) -> None:
-    register_biomechanics_api(app)
+    register_biomechanics_api(app, visible_session=_visible_session, workspace_dir=_workspace_dir)
 
     @app.get("/api/sessions")
     @login_required
     def api_sessions():
-        sessions = _load_sessions(g.user["id"])
+        sessions = _visible_sessions()
+        if _is_player():
+            sessions = [
+                {key: value for key, value in row.items() if key != "biomechanics_result_path"}
+                for row in sessions
+            ]
         return jsonify({"sessions": sessions})
 
     @app.post("/api/sessions")
-    @login_required
+    @coach_required
     def api_create_session():
         payload = request.get_json(force=True) or {}
+        for field in ("best", "rpe", "duration_minutes", "implement_weight_kg", "fouls"):
+            if payload.get(field) == "":
+                payload[field] = None
         athlete_name = (payload.get("athlete") or DEFAULT_ATHLETE_PLACEHOLDER).strip() or DEFAULT_ATHLETE_PLACEHOLDER
         team_name = (payload.get("team") or "Unassigned").strip() or "Unassigned"
-        team_id = _get_or_create_team(g.user["id"], team_name)
-        athlete_id = _get_or_create_athlete(g.user["id"], athlete_name, team_id)
         try:
             result = services.build_session_from_inputs(
                 date_text=payload.get("date"),
@@ -298,22 +523,21 @@ def register_api(app: Flask) -> None:
         except Exception as exc:  # pragma: no cover - surfacing to client
             return jsonify({"error": str(exc)}), 400
 
+        team_id = _get_or_create_team(g.user["id"], team_name)
+        athlete_id = _get_or_create_athlete(g.user["id"], athlete_name, team_id)
         session_dict = result.session.to_dict()
-        session_dict["id"] = payload.get("id") or uuid.uuid4().hex[:16]
+        session_dict["id"] = uuid.uuid4().hex
+        session_dict["athlete_id"] = athlete_id
         session_dict["athlete_hash"] = uuid.uuid5(uuid.NAMESPACE_DNS, athlete_name).hex[:12]
         session_dict["event"] = payload.get("event") or DEFAULT_EVENT
         session_dict["team"] = team_name
         session_dict["team_id"] = team_id
-        _append_session(g.user["id"], session_dict)
-        _purge_demo_data_if_needed(g.user["id"])
-        # Keep athlete table in sync by logging throw distance if present
-        if session_dict.get("best"):
-            storage.log_throw_distance(athlete_id, session_dict["date"], session_dict["event"], session_dict["best"])
-        summary = _build_summary(g.user["id"], group="week")
+        _append_session(g.user["id"], session_dict, record_best_throw=True)
+        summary = _build_summary(_load_sessions(g.user["id"]), group="week")
         return jsonify({"session": session_dict, "summary": summary})
 
     @app.delete("/api/sessions/<session_id>")
-    @login_required
+    @coach_required
     def api_delete_session(session_id: str):
         removed = _delete_session(g.user["id"], session_id)
         if not removed:
@@ -324,8 +548,9 @@ def register_api(app: Flask) -> None:
     @login_required
     def api_summary():
         group = request.args.get("group", "week")
+        team = request.args.get("team", "all")
         try:
-            summary = _build_summary(g.user["id"], group=group)
+            summary = _build_summary(_visible_sessions(), group=group, team=team)
         except Exception as exc:  # pragma: no cover
             return jsonify({"error": str(exc)}), 400
         return jsonify(summary)
@@ -334,12 +559,12 @@ def register_api(app: Flask) -> None:
     @login_required
     def api_summary_table():
         group = request.args.get("group", "week")
-        summary = _build_summary(g.user["id"], group=group)
+        summary = _build_summary(_visible_sessions(), group=group)
         table = summary.get("table", "")
         return jsonify({"table": table})
 
     @app.post("/api/reports/weekly")
-    @login_required
+    @coach_required
     def api_weekly_report():
         payload = request.get_json(force=True) or {}
         athlete = (payload.get("athlete") or "").strip()
@@ -351,8 +576,9 @@ def register_api(app: Flask) -> None:
         else:
             events = [str(e).strip() for e in events_raw if str(e).strip()]
         team_name = (payload.get("team") or "").strip() or None
+        if team_name == "all":
+            team_name = None
         school_name = (payload.get("school") or "").strip() or None
-        team_filter = (payload.get("team") or "").strip() or None
         week_ending_raw = (payload.get("week_ending") or "").strip()
         week_ending: date | None = None
         if week_ending_raw:
@@ -361,10 +587,12 @@ def register_api(app: Flask) -> None:
             except Exception:
                 return jsonify({"error": "week_ending must be YYYY-MM-DD"}), 400
 
-        _set_user_env(g.user["id"])
         sessions = storage.load_sessions()
-        if team_filter:
-            sessions = [s for s in sessions if (s.get("team") or "").lower() == team_filter.lower()]
+        if team_name:
+            sessions = [
+                row for row in sessions
+                if (row.get("team") or "Unassigned").casefold() == team_name.casefold()
+            ]
         output_dir = WEBAPP_DATA / "userspace" / g.user["id"] / "reports"
         output_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -379,22 +607,45 @@ def register_api(app: Flask) -> None:
             )
         except Exception as exc:  # pragma: no cover
             return jsonify({"error": str(exc)}), 400
-        _record_report_generated(g.user["id"])
+        for path in pdf_paths:
+            artifacts.save(f"reports/{g.user['id']}/{path.name}", path)
         return jsonify(
             {
                 "message": f"Saved {len(pdf_paths)} PDF report(s) to {output_dir}",
                 "files": [str(path) for path in pdf_paths],
+                "downloads": [
+                    {
+                        "name": path.name,
+                        "url": url_for("download_weekly_report", filename=path.name),
+                    }
+                    for path in pdf_paths
+                ],
             }
         )
+
+    @app.get("/reports/download/<filename>")
+    @coach_required
+    def download_weekly_report(filename: str):
+        if not filename.endswith(".pdf"):
+            abort(404)
+        output_dir = WEBAPP_DATA / "userspace" / g.user["id"] / "reports"
+        if not artifacts.materialize(f"reports/{g.user['id']}/{filename}", output_dir / filename):
+            abort(404)
+        return send_from_directory(output_dir, filename, as_attachment=True)
 
     @app.get("/api/strength-logs")
     @login_required
     def api_strength_logs():
-        logs = _load_strength_logs(g.user["id"])
+        if _is_player():
+            profile = _player_profile()
+            connection = _player_request()
+            logs = _load_strength_logs(connection["coach_id"], athlete_id=profile["id"]) if profile else []
+        else:
+            logs = _load_strength_logs(g.user["id"])
         return jsonify({"logs": logs})
 
     @app.post("/api/training/log-lift")
-    @login_required
+    @coach_required
     def api_log_lift():
         payload = request.get_json(force=True) or {}
         athlete = (payload.get("athlete") or "").strip() or DEFAULT_ATHLETE_PLACEHOLDER
@@ -413,19 +664,21 @@ def register_api(app: Flask) -> None:
         return jsonify({"message": "Set logged."})
 
     @app.post("/api/training/plan")
-    @login_required
+    @coach_required
     def api_training_plan():
         payload = request.get_json(force=True) or {}
         athlete_name = (payload.get("athlete") or "").strip()
         if not athlete_name:
             return jsonify({"error": "athlete is required"}), 400
-        athlete_id = _get_or_create_athlete(g.user["id"], athlete_name)
+        athlete_id = _lookup_athlete_id(g.user["id"], athlete_name)
+        if athlete_id is None:
+            return jsonify({"error": "Athlete not found."}), 404
         profile = _fetch_athlete_profile(g.user["id"], athlete_id)
         plan = storage.generate_workout(profile or {"id": athlete_id, "name": athlete_name})
         return jsonify({"plan": plan})
 
     @app.post("/api/forecast")
-    @login_required
+    @coach_required
     def api_forecast():
         payload = request.get_json(force=True) or {}
         athlete_name = (payload.get("athlete") or "").strip()
@@ -435,26 +688,26 @@ def register_api(app: Flask) -> None:
             return jsonify({"error": "athlete is required"}), 400
         athlete_id = _lookup_athlete_id(g.user["id"], athlete_name)
         if athlete_id is None:
-            athlete_id = _get_or_create_athlete(g.user["id"], athlete_name)
+            return jsonify({"error": "Athlete not found."}), 404
         _backfill_throw_logs(g.user["id"], athlete_name, athlete_id)
         forecast = storage.predict_trends(athlete_id, metric, days_ahead=days)
         profile = _fetch_athlete_profile(g.user["id"], athlete_id)
         return jsonify({"forecast": forecast, "profile": profile})
 
     @app.get("/api/athletes")
-    @login_required
+    @coach_required
     def api_athletes():
         athletes = _list_athletes(g.user["id"])
         return jsonify({"athletes": athletes})
 
     @app.get("/api/athletes/profiles")
-    @login_required
+    @coach_required
     def api_athlete_profiles():
         athletes = _list_athletes(g.user["id"], include_profile=True)
         return jsonify({"athletes": athletes})
 
     @app.post("/api/athletes/<int:athlete_id>/profile")
-    @login_required
+    @coach_required
     def api_update_athlete(athlete_id: int):
         payload = request.get_json(force=True) or {}
         benchmarks = {}
@@ -484,7 +737,7 @@ def register_api(app: Flask) -> None:
         return jsonify({"athlete": athlete})
 
     @app.post("/api/import/roster")
-    @login_required
+    @coach_required
     @require_role("head_coach")
     def api_import_roster():
         if "file" not in request.files:
@@ -515,7 +768,7 @@ def register_api(app: Flask) -> None:
         return jsonify(summary)
 
     @app.post("/api/import/sessions")
-    @login_required
+    @coach_required
     @require_role("head_coach")
     def api_import_sessions():
         if "file" not in request.files:
@@ -553,7 +806,8 @@ def register_api(app: Flask) -> None:
                 session_payload = session_result.session.to_dict()
                 session_payload["athlete"] = athlete
                 session_payload["team"] = team_name
-                session_payload["id"] = uuid.uuid4().hex[:16]
+                session_payload["id"] = uuid.uuid4().hex
+                session_payload["athlete_id"] = athlete_id
                 session_payload["athlete_hash"] = uuid.uuid5(uuid.NAMESPACE_DNS, athlete).hex[:12]
                 session_payload["team_id"] = team_id
                 _append_session(g.user["id"], session_payload)
@@ -563,7 +817,7 @@ def register_api(app: Flask) -> None:
         return jsonify(summary)
 
     @app.get("/api/export/sessions")
-    @login_required
+    @coach_required
     def api_export_sessions():
         team = request.args.get("team")
         sessions = _load_sessions(g.user["id"])
@@ -573,16 +827,17 @@ def register_api(app: Flask) -> None:
         output_dir.mkdir(parents=True, exist_ok=True)
         path = output_dir / f"sessions_export_{datetime.utcnow().isoformat()}.csv"
         storage.export_sessions_csv(path, sessions)
+        artifacts.save(f"exports/{g.user['id']}/{path.name}", path)
         return jsonify({"file": str(path)})
 
     @app.get("/api/teams")
     @login_required
     def api_teams():
-        teams = _list_teams(g.user["id"])
+        teams = [] if _is_player() else _list_teams(g.user["id"])
         return jsonify({"teams": teams})
 
     @app.post("/api/teams")
-    @login_required
+    @coach_required
     @require_role("head_coach")
     def api_create_team():
         payload = request.get_json(force=True) or {}
@@ -593,25 +848,9 @@ def register_api(app: Flask) -> None:
         return jsonify({"team": {"id": team_id, "name": name}})
 
 
-def _set_user_env(user_id: str) -> None:
-    user_dir = WEBAPP_DATA / "userspace" / user_id
-    user_dir.mkdir(parents=True, exist_ok=True)
-    db_file = user_dir / "throws_tracker.db"
-    sessions_file = user_dir / "sessions.json"
-    onboarding_file = user_dir / "onboarding.json"
-    os.environ[f"{PRIMARY_PREFIX}DATA_DIR"] = str(user_dir)
-    os.environ[f"{PRIMARY_PREFIX}DB_FILE"] = str(db_file)
-    os.environ[f"{PRIMARY_PREFIX}SESSIONS_FILE"] = str(sessions_file)
-    os.environ[f"{LEGACY_PREFIX}DATA_DIR"] = str(user_dir)
-    os.environ[f"{LEGACY_PREFIX}DB_FILE"] = str(db_file)
-    os.environ[f"{LEGACY_PREFIX}SESSIONS_FILE"] = str(sessions_file)
-    if not onboarding_file.exists():
-        onboarding_file.write_text(json.dumps({}, indent=2))
-
-
 def _load_sessions(user_id: str) -> list[dict[str, Any]]:
-    _set_user_env(user_id)
-    sessions = storage.load_sessions()
+    with storage.workspace(_workspace_dir(user_id)):
+        sessions = storage.load_sessions()
     # Fill required defaults for downstream analytics
     for record in sessions:
         record.setdefault("event", DEFAULT_EVENT)
@@ -628,24 +867,105 @@ def _load_sessions(user_id: str) -> list[dict[str, Any]]:
     return sessions
 
 
-def _append_session(user_id: str, session: dict[str, Any]) -> None:
-    _set_user_env(user_id)
-    storage.append_session(session)
+def _player_request() -> dict[str, Any] | None:
+    if "player_request" not in g:
+        g.player_request = coaching.player_request(g.user["id"])
+    return g.player_request
+
+
+def _player_profile() -> dict[str, Any] | None:
+    if "player_profile" not in g:
+        connection = _player_request()
+        g.player_profile = (
+            _fetch_athlete_profile(connection["coach_id"], connection["athlete_id"])
+            if connection and connection["status"] == "approved" else None
+        )
+    return g.player_profile
+
+
+def _visible_sessions() -> list[dict[str, Any]]:
+    if not _is_player():
+        return _load_sessions(g.user["id"])
+    profile = _player_profile()
+    if profile is None:
+        return []
+    sessions = _load_sessions(_player_request()["coach_id"])
+    return [
+        row for row in sessions
+        if (
+            str(row["athlete_id"]) == str(profile["id"])
+            if row.get("athlete_id") is not None
+            else (row.get("athlete") or "").strip() == profile["name"]
+        )
+    ]
+
+
+def _visible_session(session_id: str) -> tuple[str, dict[str, Any]] | None:
+    if not g.user:
+        return None
+    owner_id = g.user["id"]
+    profile = None
+    if _is_player():
+        profile = _player_profile()
+        if profile is None:
+            return None
+        owner_id = _player_request()["coach_id"]
+    with storage.workspace(_workspace_dir(owner_id)):
+        session = storage.get_session_by_id(session_id)
+    if session is None:
+        return None
+    if profile is not None:
+        athlete_id = session.get("athlete_id")
+        linked = str(athlete_id) == str(profile["id"]) if athlete_id is not None else (
+            (session.get("athlete") or "").strip() == profile["name"]
+        )
+        if not linked:
+            return None
+    return owner_id, session
+
+
+def _player_analyses(*, limit: int | None = None) -> list[dict[str, Any]]:
+    completed = sorted(
+        (row for row in _visible_sessions() if str(row.get("biomechanics_status")).lower() == "complete"),
+        key=lambda row: (row.get("biomechanics_timestamp") or "", row.get("date") or ""),
+        reverse=True,
+    )
+    analyses = []
+    for session in completed[:limit]:
+        bundle = storage.read_session_biomechanics(session, include_metrics=False)
+        comparison = bundle["comparison_report"]
+        feedback = bundle["feedback"]
+        cue = next(
+            (item["feedback_text"] for item in feedback if isinstance(item, dict) and item.get("feedback_text")),
+            "",
+        ) if isinstance(feedback, list) else ""
+        analyses.append({
+            "session": session,
+            "score": comparison.get("overall_score") if isinstance(comparison, dict) else None,
+            "cue": cue,
+        })
+    return analyses
+
+
+def _append_session(user_id: str, session: dict[str, Any], *, record_best_throw: bool = False) -> None:
+    with storage.workspace(_workspace_dir(user_id)):
+        storage.add_session(session, record_best_throw=record_best_throw)
+
 
 
 def _delete_session(user_id: str, session_id: str) -> bool:
-    _set_user_env(user_id)
-    sessions = storage.load_sessions()
-    filtered = [row for row in sessions if str(row.get("id")) != str(session_id)]
-    if len(filtered) == len(sessions):
-        return False
-    storage.save_sessions(filtered)
-    return True
+    with storage.workspace(_workspace_dir(user_id)):
+        return storage.delete_session(session_id)
 
 
-def _build_summary(user_id: str, *, group: str) -> dict[str, Any]:
-    _set_user_env(user_id)
-    sessions = _load_sessions(user_id)
+def _build_summary(sessions: list[dict[str, Any]], *, group: str, team: str = "all") -> dict[str, Any]:
+    if team != "all":
+        team_key = team.casefold()
+        sessions = [
+            row
+            for row in sessions
+            if (row.get("team") or "Unassigned").casefold() == team_key
+        ]
     report = services.build_summary_report(sessions, group=group)
     rows = [
         {
@@ -709,7 +1029,7 @@ def _build_summary(user_id: str, *, group: str) -> dict[str, Any]:
         if report.date_range
         else None,
     }
-    series = _build_series(sessions)
+    series = _build_series(sessions, group=group)
     table = services.render_summary_table(report)
     return {
         "summary": {
@@ -725,11 +1045,18 @@ def _build_summary(user_id: str, *, group: str) -> dict[str, Any]:
     }
 
 
-def _build_series(sessions: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    from ..analysis import group_by_week, mean_best_by_group, median_best_by_group, total_throws_by_group
+def _build_series(sessions: Iterable[dict[str, Any]], *, group: str) -> list[dict[str, Any]]:
+    from ..analysis import (
+        group_by_month,
+        group_by_week,
+        mean_best_by_group,
+        median_best_by_group,
+        total_throws_by_group,
+    )
 
     series: list[dict[str, Any]] = []
-    groups = group_by_week(sessions)
+    group_sessions = group_by_month if group.lower() == "month" else group_by_week
+    groups = group_sessions(sessions)
     mean_map = mean_best_by_group(groups)
     median_map = median_best_by_group(groups)
     throws_map = total_throws_by_group(groups)
@@ -745,93 +1072,62 @@ def _build_series(sessions: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return series
 
 
-def _load_strength_logs(user_id: str) -> list[dict[str, Any]]:
-    _set_user_env(user_id)
-    logs: list[dict[str, Any]] = []
-    with storage.open_database(readonly=True) as conn:
-        rows = conn.execute(
-            """
-            SELECT l.id, l.logged_at, l.exercise, l.load_kg, l.reps, l.notes, a.name
-            FROM StrengthLogs l
-            JOIN Athletes a ON l.athlete_id = a.id
-            ORDER BY l.logged_at DESC
-            """
-        ).fetchall()
-        for row in rows:
-            log_id, logged_at, exercise, load_kg, reps, notes, athlete = row
-            logs.append(
-                {
-                    "id": log_id,
-                    "date": str(logged_at),
-                    "exercise": exercise,
-                    "load_kg": load_kg,
-                    "reps": reps,
-                    "notes": notes,
-                    "athlete": athlete,
-                }
-            )
-    return logs
+
+def _load_strength_logs(user_id: str, *, athlete_id: int | None = None) -> list[dict[str, Any]]:
+    with storage.workspace(_workspace_dir(user_id)):
+        athletes = {row["id"]: row["name"] for row in storage.records("athletes")}
+        filters = {"athlete_id": athlete_id} if athlete_id is not None else {}
+        logs = storage.records("strengthLogs", **filters)
+    return [
+        {
+            "id": row["id"], "date": row["logged_at"], "exercise": row["exercise"],
+            "load_kg": row.get("load_kg"), "reps": row.get("reps"), "notes": row.get("notes"),
+            "athlete": athletes[row["athlete_id"]],
+        }
+        for row in sorted(logs, key=lambda row: row["logged_at"], reverse=True)
+        if row["athlete_id"] in athletes
+    ]
+
+
+def _profile_fields(row: dict[str, Any]) -> dict[str, Any]:
+    height, weight = row.get("height_cm"), row.get("weight_kg")
+    benchmarks = row.get("strength_benchmarks")
+    return {
+        "height_cm": height, "weight_kg": weight,
+        "bench_1rm_kg": _coerce_benchmark(benchmarks, "bench press"),
+        "squat_1rm_kg": _coerce_benchmark(benchmarks, "back squat"),
+        "bmi": _bmi(height, weight), "notes": row.get("notes"),
+    }
 
 
 def _list_athletes(user_id: str, *, include_profile: bool = False) -> list[dict[str, Any]]:
-    _set_user_env(user_id)
     _sync_athletes_from_sessions(user_id)
-    athletes: list[dict[str, Any]] = []
-    with storage.open_database(readonly=True) as conn:
-        rows = conn.execute(
-            """
-            SELECT a.id, a.name, a.height_cm, a.weight_kg, a.strength_benchmarks, a.notes, a.throwing_style, a.team_id, t.name
-            FROM Athletes a
-            LEFT JOIN Teams t ON a.team_id = t.id
-            ORDER BY a.name
-            """
-        ).fetchall()
-        for row in rows:
-            athlete_id, name, height, weight, benchmarks_json, notes, throwing_style, team_id, team_name = row
-            entry: dict[str, Any] = {
-                "id": athlete_id,
-                "name": name,
-                "team_id": team_id,
-                "team": team_name,
-                "throwing_style": throwing_style,
-            }
-            if include_profile:
-                entry.update(
-                    {
-                        "height_cm": height,
-                        "weight_kg": weight,
-                        "bench_1rm_kg": _coerce_benchmark(benchmarks_json, "bench press"),
-                        "squat_1rm_kg": _coerce_benchmark(benchmarks_json, "back squat"),
-                        "bmi": _bmi(height, weight),
-                        "notes": notes,
-                    }
-                )
-            athletes.append(entry)
+    with storage.workspace(_workspace_dir(user_id)):
+        teams = {row["id"]: row["name"] for row in storage.records("teams")}
+        rows = storage.records("athletes")
+    athletes = []
+    for row in sorted(rows, key=lambda row: row["name"]):
+        team_id = row.get("team_id")
+        entry = {"id": row["id"], "name": row["name"], "team_id": team_id,
+                 "team": teams.get(team_id), "throwing_style": row.get("throwing_style")}
+        if include_profile:
+            entry.update(_profile_fields(row))
+        athletes.append(entry)
     return athletes
 
 
 def _fetch_athlete_profile(user_id: str, athlete_id: int) -> dict[str, Any] | None:
-    _set_user_env(user_id)
-    with storage.open_database(readonly=True) as conn:
-        row = conn.execute(
-            "SELECT id, name, throwing_style, height_cm, weight_kg, strength_benchmarks, notes FROM Athletes WHERE id = ?",
-            (athlete_id,),
-        ).fetchone()
-        if not row:
+    with storage.workspace(_workspace_dir(user_id)):
+        row = storage.record("athletes", athlete_id)
+        if row is None:
             return None
-        athlete_id, name, throwing_style, height, weight, benchmarks_json, notes = row
-        profile = {
-            "id": athlete_id,
-            "name": name,
-            "throwing_style": throwing_style,
-            "height_cm": height,
-            "weight_kg": weight,
-            "bench_1rm_kg": _coerce_benchmark(benchmarks_json, "bench press"),
-            "squat_1rm_kg": _coerce_benchmark(benchmarks_json, "back squat"),
-            "bmi": _bmi(height, weight),
-            "notes": notes,
-        }
-    return profile
+        team_id = row.get("team_id")
+        team = storage.record("teams", team_id) if team_id is not None else None
+    return {
+        "id": row["id"], "name": row["name"], "throwing_style": row.get("throwing_style"),
+        "team_id": team_id, "team": team["name"] if team else None,
+        **_profile_fields(row),
+    }
 
 
 def _coerce_benchmark(raw_json: Any, exercise: str) -> float | None:
@@ -839,13 +1135,7 @@ def _coerce_benchmark(raw_json: Any, exercise: str) -> float | None:
         data = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
     except Exception:
         return None
-    if not isinstance(data, dict):
-        return None
-    value = data.get(exercise)
-    try:
-        return float(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
+    return lookup_benchmark_value(data, exercise)
 
 
 def _bmi(height_cm: Any, weight_kg: Any) -> float | None:
@@ -859,76 +1149,72 @@ def _bmi(height_cm: Any, weight_kg: Any) -> float | None:
     return None
 
 
+
+def _email_index(email: str) -> str:
+    return f"accountEmails/{sha256(email.encode()).hexdigest()}"
+
+
 def _get_user_by_email(email: str) -> dict[str, Any] | None:
-    users = _load_users()
-    for user in users:
-        if user["email"] == email:
-            user.setdefault("role", "head_coach")
-            return user
-    return None
+    index = firestore.get_store().get(_email_index(email))
+    return _get_user_by_id(index["id"]) if index else None
 
 
 def _get_user_by_id(user_id: str) -> dict[str, Any] | None:
-    users = _load_users()
-    for user in users:
-        if user["id"] == user_id:
-            user.setdefault("role", "head_coach")
-            return user
-    return None
+    user = firestore.get_store().get(f"accounts/{user_id}")
+    return user if user and user.get("auth_provider") == "firebase" else None
 
 
-def _create_user(*, name: str, email: str, password: str) -> dict[str, Any]:
-    users = _load_users()
-    new_user = {
-        "id": uuid.uuid4().hex[:16],
-        "name": name,
-        "email": email,
-        "password_hash": generate_password_hash(password),
+def _start_user_session(user_id: str):
+    flask_session.clear()
+    flask_session.permanent = True
+    flask_session.update(user_id=user_id, auth_provider="firebase")
+    return redirect(url_for("dashboard"))
+
+
+def _registration_identity(email: str, password: str) -> dict[str, str]:
+    try:
+        return firebase_auth.sign_up(email, password)
+    except firebase_auth.AccountError as exc:
+        if exc.code != "EMAIL_EXISTS":
+            raise
+        # A previous registration can create the Firebase identity before its profile is saved.
+        try:
+            return firebase_auth.sign_in(email, password)
+        except firebase_auth.AccountError:
+            raise exc from None
+
+
+def _create_user(*, identity: dict[str, str], name: str, account_type: str) -> dict[str, Any] | None:
+    user = {
+        **identity, "name": name,
+        "auth_provider": "firebase",
         "created_at": datetime.utcnow().isoformat(),
-        "role": "head_coach",
+        "role": "player" if account_type == "player" else "head_coach",
     }
-    users.append(new_user)
-    _save_users(users)
-    # Prime the user data dir
-    _set_user_env(new_user["id"])
-    return new_user
+
+    def create(tx):
+        path = f"accounts/{identity['id']}"
+        if tx.get(path) is not None:
+            return None
+        tx.set(path, user)
+        tx.set(_email_index(identity["email"]), {"id": identity["id"]})
+        return user
+
+    return firestore.get_store().atomic(create)
 
 
 def _load_users() -> list[dict[str, Any]]:
-    if not USERS_FILE.exists():
-        USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        USERS_FILE.write_text(json.dumps({"users": []}, indent=2))
-    raw = USERS_FILE.read_text().strip() or '{"users": []}'
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        payload = {"users": []}
-    return payload.get("users", [])
-
-
-def _save_users(users: list[dict[str, Any]]) -> None:
-    USERS_FILE.write_text(json.dumps({"users": users}, indent=2))
+    return firestore.get_store().list("accounts", auth_provider="firebase")
 
 
 def _lookup_athlete_id(user_id: str, name: str) -> int | None:
-    _set_user_env(user_id)
-    with storage.open_database(readonly=True) as conn:
-        row = conn.execute("SELECT id FROM Athletes WHERE name = ? LIMIT 1", (name,)).fetchone()
-        if row:
-            return int(row[0])
-    return None
+    with storage.workspace(_workspace_dir(user_id)):
+        return storage.lookup_id("athletes", name)
 
 
 def _get_or_create_athlete(user_id: str, name: str, team_id: int | None = None) -> int:
-    clean = (name or DEFAULT_ATHLETE_PLACEHOLDER).strip() or DEFAULT_ATHLETE_PLACEHOLDER
-    _set_user_env(user_id)
-    with storage.open_database() as conn:
-        row = conn.execute("SELECT id FROM Athletes WHERE name = ? LIMIT 1", (clean,)).fetchone()
-        if row:
-            return int(row[0])
-        cursor = conn.execute("INSERT INTO Athletes (name, team_id) VALUES (?, ?)", (clean, team_id))
-        conn.commit()
-        return int(cursor.lastrowid)
+    with storage.workspace(_workspace_dir(user_id)):
+        return storage.named_record("athletes", name.strip(), team_id=team_id)
 
 
 def _float_or_none(value: Any) -> float | None:
@@ -943,7 +1229,6 @@ def _sync_athletes_from_sessions(user_id: str) -> None:
     Ensure all athlete names present in session logs also exist in the Athletes table.
     This keeps dropdowns populated even for legacy data before profiles were created.
     """
-    _set_user_env(user_id)
     names = { (row.get("athlete") or "").strip() for row in _load_sessions(user_id) }
     names = {name for name in names if name}
     if not names:
@@ -957,16 +1242,13 @@ def _backfill_throw_logs(user_id: str, athlete_name: str, athlete_id: int) -> No
     For legacy data where throw distances were only stored in sessions.json,
     insert throw logs so forecasting has a proper time series.
     """
-    _set_user_env(user_id)
     sessions = [row for row in _load_sessions(user_id) if (row.get("athlete") or "").strip() == athlete_name]
     if not sessions:
         return
-    with storage.open_database(readonly=True) as conn:
-        existing = conn.execute(
-            "SELECT logged_at, event, distance FROM ThrowLogs WHERE athlete_id = ?",
-            (athlete_id,),
-        ).fetchall()
-    existing_keys = {(str(dt).split("T")[0], ev or "", float(dist)) for dt, ev, dist in existing}
+    existing_keys = {
+        (str(row["logged_at"]).split("T")[0], row.get("event") or "", float(row["distance"]))
+        for row in storage.records("throwLogs", athlete_id=athlete_id)
+    }
 
     inserted = 0
     for session in sessions:
@@ -988,6 +1270,7 @@ def _backfill_throw_logs(user_id: str, athlete_name: str, athlete_id: int) -> No
         try:
             storage.log_throw_distance(athlete_id, date_key, event, float(best))
             inserted += 1
+            existing_keys.add(key)
         except Exception:
             continue
     if inserted:
@@ -998,49 +1281,18 @@ def _backfill_throw_logs(user_id: str, athlete_name: str, athlete_id: int) -> No
             pass
 
 
+
 def _list_teams(user_id: str) -> list[dict[str, Any]]:
-    _set_user_env(user_id)
     _ensure_default_team(user_id)
-    with storage.open_database(readonly=True) as conn:
-        rows = conn.execute(
-            "SELECT id, name, program_name, school_name, color, short_code FROM Teams ORDER BY name"
-        ).fetchall()
-    return [
-        {
-          "id": row[0],
-          "name": row[1],
-          "program_name": row[2],
-          "school_name": row[3],
-          "color": row[4],
-          "short_code": row[5],
-        }
-        for row in rows
-    ]
+    with storage.workspace(_workspace_dir(user_id)):
+        rows = storage.records("teams")
+    fields = ("id", "name", "program_name", "school_name", "color", "short_code")
+    return [{field: row.get(field) for field in fields} for row in sorted(rows, key=lambda row: row["name"])]
 
 
 def _get_or_create_team(user_id: str, name: str | None) -> int:
-    clean = (name or "Unassigned").strip() or "Unassigned"
-    _set_user_env(user_id)
-    try:
-        with storage.open_database() as conn:
-            row = conn.execute("SELECT id FROM Teams WHERE name = ? LIMIT 1", (clean,)).fetchone()
-            if row:
-                return int(row[0])
-            cursor = conn.execute("INSERT INTO Teams (name) VALUES (?)", (clean,))
-            conn.commit()
-            return int(cursor.lastrowid)
-    except sqlite3.OperationalError as exc:
-        if "no such table: Teams" not in str(exc):
-            raise
-        # legacy database without Teams table; rebuild schema then retry once
-        storage._ensure_database()
-        with storage.open_database() as conn:
-            row = conn.execute("SELECT id FROM Teams WHERE name = ? LIMIT 1", (clean,)).fetchone()
-            if row:
-                return int(row[0])
-            cursor = conn.execute("INSERT INTO Teams (name) VALUES (?)", (clean,))
-            conn.commit()
-            return int(cursor.lastrowid)
+    with storage.workspace(_workspace_dir(user_id)):
+        return storage.named_record("teams", (name or "").strip() or "Unassigned")
 
 
 def _ensure_default_team(user_id: str) -> int:
@@ -1051,215 +1303,13 @@ def _lookup_team_id_by_name(user_id: str, name: str) -> int | None:
     clean = (name or "").strip()
     if not clean:
         return None
-    _set_user_env(user_id)
-    with storage.open_database(readonly=True) as conn:
-        row = conn.execute("SELECT id FROM Teams WHERE name = ? LIMIT 1", (clean,)).fetchone()
-        if row:
-            return int(row[0])
-    return None
+    with storage.workspace(_workspace_dir(user_id)):
+        return storage.lookup_id("teams", clean)
 
 
 def _update_athlete_team(user_id: str, athlete_id: int, team_id: int) -> None:
-    _set_user_env(user_id)
-    with storage.open_database() as conn:
-        conn.execute("UPDATE Athletes SET team_id = ? WHERE id = ?", (team_id, athlete_id))
-        conn.commit()
-
-
-def _record_failed_login(ip: str) -> None:
-    now = datetime.utcnow()
-    FAILED_LOGINS[ip].append(now)
-    cutoff = now - datetime_timedelta(minutes=FAILED_WINDOW_MINUTES)
-    FAILED_LOGINS[ip] = [ts for ts in FAILED_LOGINS[ip] if ts >= cutoff]
-
-
-def _clear_failed_login(ip: str) -> None:
-    FAILED_LOGINS.pop(ip, None)
-
-
-def _is_rate_limited(ip: str) -> bool:
-    now = datetime.utcnow()
-    cutoff = now - datetime_timedelta(minutes=FAILED_WINDOW_MINUTES)
-    attempts = FAILED_LOGINS.get(ip, [])
-    recent = [ts for ts in attempts if ts >= cutoff]
-    FAILED_LOGINS[ip] = recent
-    return len(recent) >= MAX_FAILED_ATTEMPTS
-
-
-def _load_onboarding_state(user_id: str) -> dict[str, Any]:
-    _set_user_env(user_id)
-    state_file = WEBAPP_DATA / "userspace" / user_id / "onboarding.json"
-    try:
-        raw = state_file.read_text()
-        return json.loads(raw) if raw else {}
-    except Exception:
-        return {}
-
-
-def _save_onboarding_state(user_id: str, state: dict[str, Any]) -> None:
-    _set_user_env(user_id)
-    state_file = WEBAPP_DATA / "userspace" / user_id / "onboarding.json"
-    current = _load_onboarding_state(user_id)
-    current.update(state)
-    state_file.write_text(json.dumps(current, indent=2))
-
-
-def _record_report_generated(user_id: str) -> None:
-    _save_onboarding_state(
-        user_id,
-        {
-            "last_report_generated": datetime.utcnow().isoformat(),
-        },
-    )
-
-
-def _maybe_seed_demo_data(user_id: str) -> bool:
-    flag = os.environ.get("ENABLE_DEMO_SEED", "1").lower()
-    if flag in {"0", "false", "no"}:
-        return False
-    athletes = _list_athletes(user_id)
-    sessions = _load_sessions(user_id)
-    if athletes or sessions:
-        return False
-    _set_user_env(user_id)
-    demo_team_id = _get_or_create_team(user_id, "Demo Team")
-    demo_athletes = [
-        {"name": "Demo Athlete A", "height_cm": 185, "weight_kg": 86, "team_id": demo_team_id},
-        {"name": "Demo Athlete B", "height_cm": 178, "weight_kg": 82, "team_id": demo_team_id},
-    ]
-    for entry in demo_athletes:
-        athlete_id = _get_or_create_athlete(user_id, entry["name"], entry.get("team_id"))
-        try:
-            storage.update_athlete_profile(
-                athlete_id,
-                height_cm=entry.get("height_cm"),
-                weight_kg=entry.get("weight_kg"),
-                notes="Demo profile",
-            )
-        except Exception:
-            continue
-    base_date = datetime.utcnow().date()
-    demo_sessions = []
-    throws_template = [61.2, 62.0, 63.1, 64.4]
-    for i in range(7):
-        day = base_date - timedelta(days=i)
-        athlete = demo_athletes[i % len(demo_athletes)]["name"]
-        athlete_team_id = demo_athletes[i % len(demo_athletes)]["team_id"]
-        # Give demo athlete A an upward trend and demo athlete B a downward trend
-        if athlete.endswith("A"):
-            best = 60.0 + i * 0.8
-        else:
-            best = 66.0 - i * 0.7
-        session = services.build_session_from_inputs(
-            date_text=day.isoformat(),
-            best=best,
-            throws=",".join(str(v) for v in throws_template),
-            rpe=6 + (i % 3),
-            notes="Demo session data to preview analytics.",
-            tags="demo, seeded",
-            duration_minutes=70 - i,
-            athlete=athlete,
-            event=DEFAULT_EVENT,
-            team="Demo Squad",
-            implement_weight_kg=0.8,
-            technique="Full run",
-            fouls=0,
-        )
-        session_dict = session.session.to_dict()
-        session_dict["id"] = uuid.uuid4().hex[:16]
-        session_dict["athlete"] = athlete
-        session_dict["athlete_hash"] = uuid.uuid5(uuid.NAMESPACE_DNS, athlete).hex[:12]
-        session_dict["event"] = DEFAULT_EVENT
-        session_dict["team"] = "Demo Team"
-        session_dict["team_id"] = athlete_team_id
-        session_dict["tags"] = ["demo", "seeded"]
-        demo_sessions.append(session_dict)
-    for entry in demo_sessions:
-        _append_session(user_id, entry)
-        if entry.get("best"):
-            try:
-                athlete_id = _lookup_athlete_id(user_id, entry.get("athlete") or "")
-                if athlete_id:
-                    storage.log_throw_distance(athlete_id, entry["date"], entry["event"], float(entry["best"]))
-            except Exception:
-                pass
-    _save_onboarding_state(user_id, {"demo_seeded": True})
-    return True
-
-
-def _purge_demo_data_if_needed(user_id: str) -> None:
-    """
-    Remove demo data once a real session/athlete exists so coaches are not confused.
-    """
-    sessions = _load_sessions(user_id)
-    athletes = _list_athletes(user_id)
-    has_real_session = any(not _is_demo_session(s) for s in sessions)
-    has_real_athlete = any(not _is_demo_name(a.get("name", "")) for a in athletes)
-    if not (has_real_session or has_real_athlete):
-        return
-    demo_sessions = [s for s in sessions if _is_demo_session(s)]
-    if demo_sessions:
-        remaining = [s for s in sessions if not _is_demo_session(s)]
-        storage.save_sessions(remaining)
-    with storage.open_database() as conn:
-        try:
-            conn.execute("DELETE FROM Athletes WHERE name LIKE 'Demo %'")
-            conn.commit()
-        except Exception:
-            pass
-    state = _load_onboarding_state(user_id)
-    state["demo_seeded"] = False
-    _save_onboarding_state(user_id, state)
-
-
-def _compute_onboarding_progress(user_id: str) -> dict[str, Any]:
-    athletes = _list_athletes(user_id)
-    sessions = _load_sessions(user_id)
-    state = _load_onboarding_state(user_id)
-    today = datetime.utcnow().date()
-    has_real_athletes = any(not _is_demo_name(a.get("name", "")) for a in athletes)
-    has_recent_session = False
-    for session in sessions:
-        if _is_demo_session(session):
-            continue
-        when = _parse_session_date(session)
-        if when and when >= today - timedelta(days=7):
-            has_recent_session = True
-            break
-    has_reports = bool(state.get("last_report_generated"))
-    reports_dir = WEBAPP_DATA / "userspace" / user_id / "reports"
-    if not has_reports and reports_dir.exists():
-        has_reports = any(reports_dir.glob("*.pdf"))
-    onboarding_complete = has_real_athletes and has_recent_session and has_reports
-    demo_data_active = bool(sessions or athletes) and not has_real_athletes and not has_recent_session
-    return {
-        "has_athletes": has_real_athletes,
-        "has_sessions": has_recent_session,
-        "has_reports": has_reports,
-        "onboarding_complete": onboarding_complete,
-        "demo_data_active": demo_data_active or bool(state.get("demo_seeded")),
-    }
-
-
-def _is_demo_name(name: str) -> bool:
-    return name.lower().startswith("demo")
-
-
-def _is_demo_session(session: dict[str, Any]) -> bool:
-    athlete_name = (session.get("athlete") or "").strip().lower()
-    tags = session.get("tags") or []
-    tag_string = ",".join(tags).lower() if isinstance(tags, list) else str(tags).lower()
-    return _is_demo_name(athlete_name) or "demo" in tag_string
-
-
-def _parse_session_date(session: dict[str, Any]) -> date | None:
-    raw = (session.get("date") or "").split("T")[0]
-    if not raw:
-        return None
-    try:
-        return datetime.fromisoformat(raw).date()
-    except Exception:
-        return None
+    with storage.workspace(_workspace_dir(user_id)):
+        storage.update_record("athletes", athlete_id, {"team_id": team_id})
 
 
 # Convenience entry point for `flask run` style discovery

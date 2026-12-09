@@ -28,6 +28,32 @@ STRENGTH_EXERCISES = {
     "press",
 }
 
+# Case-insensitive aliases used when matching strength logs to forecast metrics.
+# Logs are often saved as "Bench Press" / "Squat" while queries used a single spelling.
+BENCH_PRESS_ALIASES = {
+    "bench press",
+    "bench",
+    "barbell bench",
+    "barbell bench press",
+    "benchpress",
+    "flat bench",
+    "flat bench press",
+    "bp",
+    "bench 1rm",
+}
+BACK_SQUAT_ALIASES = {
+    "back squat",
+    "squat",
+    "barbell squat",
+    "barbell back squat",
+    "backsquat",
+    "bb squat",
+    "high bar squat",
+    "low bar squat",
+    "squat 1rm",
+}
+_SQUAT_EXCLUSIONS = ("front", "overhead", "split", "goblet", "hack", "pistol")
+
 __all__ = [
     "parse_iso_date",
     "coerce_number",
@@ -39,6 +65,9 @@ __all__ = [
     "calculate_bmi",
     "calculate_session_load",
     "is_strength_exercise",
+    "normalize_exercise_name",
+    "exercise_matches_canonical",
+    "lookup_benchmark_value",
     "Session",
     "Athlete",
     "WorkoutExercise",
@@ -324,6 +353,45 @@ class WorkoutRoutine:
         self.exercises.append(exercise)
 
 
+def normalize_exercise_name(name: str | None) -> str:
+    """Collapse user-entered lift names for case-insensitive matching."""
+    collapsed = (name or "").strip().lower().replace("_", " ").replace("-", " ")
+    return " ".join(collapsed.split())
+
+
+def exercise_matches_canonical(name: str | None, canonical: str) -> bool:
+    """Return True if *name* refers to the canonical lift (bench press / back squat)."""
+    normalized = normalize_exercise_name(name)
+    target = normalize_exercise_name(canonical)
+    if not normalized or not target:
+        return False
+    if normalized == target:
+        return True
+    if target in BENCH_PRESS_ALIASES or target == "bench press":
+        if normalized in BENCH_PRESS_ALIASES:
+            return True
+        return normalized.endswith("bench press") and "incline" not in normalized
+    if target in BACK_SQUAT_ALIASES or target == "back squat":
+        if any(token in normalized for token in _SQUAT_EXCLUSIONS):
+            return False
+        return normalized in BACK_SQUAT_ALIASES or normalized.endswith("squat")
+    return False
+
+
+def lookup_benchmark_value(data: Any, exercise: str) -> float | None:
+    """Read a 1RM-style benchmark from a mapping, ignoring key capitalisation."""
+    if not isinstance(data, dict):
+        return None
+    for key, raw in data.items():
+        if not exercise_matches_canonical(str(key), exercise) and normalize_exercise_name(str(key)) != normalize_exercise_name(exercise):
+            continue
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def is_strength_exercise(name: str) -> bool:
     """
     Determine whether an exercise should be tracked as a strength lift.
@@ -331,7 +399,7 @@ def is_strength_exercise(name: str) -> bool:
     Returns True for heavy compound movements that should be logged, False for
     accessories such as cardio, mobility, or recovery work.
     """
-    normalized = (name or "").strip().lower()
+    normalized = normalize_exercise_name(name)
     if not normalized:
         return False
     if normalized in STRENGTH_EXERCISES:

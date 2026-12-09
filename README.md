@@ -15,11 +15,11 @@ Note: The CLI binary is available as both `javelin` and `throws`. The web app li
 - Multi-event tracking with configurable allowlist (defaults: javelin, discus, shot, hammer)
 - Session-RPE workload plus ACWR (rolling and EWMA) and PB flags
 - Multi-athlete workflows with teams and role-based scoping (head coach, assistants)
-- Web app: dashboard + analytics with load/readiness tooltips, fast session logging with templates, team-aware logs, weight room planner/logs, ThrowAI forecasts with explanations, reports UI, privacy/help pages
+- Web app: dashboard and analytics for saved sessions, session logging, team-aware logs, strength records, forecasts, weekly reports, and metric definitions
 - Biomechanics video analysis (experimental): drag & drop upload, pose + kinematic metrics, elite reference comparisons, coaching cues
 - Exports with provenance (CSV, Parquet, JSON + metadata); weekly PDF reports
 - Import/migration for legacy logs; deterministic demo datasets; CSV roster/session import
-- Optional SQLite-backed athlete profile, strength logs, and metric forecasting
+- Firestore-backed athlete profiles, strength logs, and metric forecasting
 
 ## Installation
 
@@ -43,7 +43,22 @@ pip install -r requirements.txt
 pip install -e ".[dev]"
 ```
 
-Set `THROWS_TRACKER_DATA_DIR` (legacy `JAVELIN_TRACKER_DATA_DIR`) if you want the CLI to store sessions outside the default `data/` directory (e.g. `export THROWS_TRACKER_DATA_DIR=~/.local/share/throws`).
+Set up Firestore before running the tracker. The CLI uses the `default` Firestore workspace unless you set `THROWS_TRACKER_WORKSPACE_ID`.
+
+### Open the web app locally
+
+Use the Firebase CLI and Java to run both emulators with a demo project.
+
+```bash
+npx firebase-tools emulators:exec --project demo-kinemathx --only auth,firestore \
+  'FIREBASE_PROJECT_ID=demo-kinemathx ./scripts/dev_webapp.sh'
+```
+
+The demo project creates temporary Firebase accounts and training records. [Firebase emulators](https://firebase.google.com/docs/emulator-suite/install_and_configure)
+
+Open [http://127.0.0.1:5001](http://127.0.0.1:5001) and select **Create a workspace**. A new workspace starts empty. Log sessions or import a CSV to populate the dashboard.
+
+Flask serves the web app and its API. Firestore stores accounts, sessions, coach connections, athlete profiles, and analysis jobs. The server uses local files as scratch space during video analysis.
 
 ## Quick Start
 
@@ -84,48 +99,60 @@ For deterministic reproduction of “anchor points don’t attach to joints” a
 - `docs/biomechanics_web_ui_path.md` (maps the exact upload→pose→overlay code path)
 - `docs/debug_env.md` + `scripts/debug_env.py` (freeze/verify dependency versions)
 
-## Web app deployment (coaches/programs)
+## Firebase setup
 
-### Configuration
-- `SECRET_KEY` (or `THROWS_TRACKER_SECRET`): required in production for session security.
-- `DATA_DIR` / `THROWS_TRACKER_DATA_DIR`: where the SQLite database and session JSON live (mount a persistent volume in Docker).
-- `SESSION_COOKIE_SECURE=1` and `FORCE_HTTPS=1`: enable when serving behind HTTPS.
-- `FLASK_ENV=production`: disable debug mode.
+1. In your Firebase project, create the default Cloud Firestore database and enable **Authentication → Sign-in method → Email/Password**. Create a dedicated backend user under **Authentication → Users** (this is not a coach login).
+2. Put that account in the ignored local `.env` file:
 
-### Run with Docker
-```
-docker build -t javelin-tracker .
-docker run -p 8000:8000 -e SECRET_KEY=change-me -e THROWS_TRACKER_DATA_DIR=/data -v $(pwd)/data:/data javelin-tracker
-```
-The container starts gunicorn on port 8000. Mount `/data` for persistence and back up that directory regularly.
+   | Variable | Value |
+   | --- | --- |
+   | `FIREBASE_PROJECT_ID` | Your Firebase project ID |
+   | `FIREBASE_API_KEY` | The Web API key from the same project |
+   | `FIREBASE_BACKEND_EMAIL` | Email of the dedicated Firebase Authentication user |
+   | `FIREBASE_BACKEND_PASSWORD` | Password of that user |
+   | `SECRET_KEY` | A random Flask signing key |
 
-### Local run (gunicorn)
-```
-export SECRET_KEY=change-me
-export THROWS_TRACKER_DATA_DIR=./data
-gunicorn -b 0.0.0.0:8000 javelin_tracker.webapp:app
-```
+3. Generate Firestore rules for that user's UID:
 
-### Migrations and schema
-Data is stored in SQLite by default. Schema changes are applied automatically at startup; keep backups of your data directory before upgrading. For production, use a durable volume and snapshot it before deploys. If you point `DB_FILE`/`DATA_DIR` at a different path, the app will initialise the schema there.
+   ```bash
+   python -m scripts.firebase_setup rules
+   ```
 
-### Backups
-- Take regular copies of the data directory (or the configured DB file) before upgrades.
-- For containerised deployments, snapshot the `/data` volume or dump the database on a schedule to object storage.
-- To restore, stop the app, replace the DB file/volume with the backup, then restart.
+   Paste the printed rules into **Firestore Database → Rules**. Cloud Run still uses IAM and bypasses these rules. [Publishing Firestore rules](https://firebase.google.com/docs/rules/manage-deploy)
 
-### Security notes
-- Passwords are hashed; set a strong `SECRET_KEY`.
-- Login attempts are rate-limited.
-- Use HTTPS in production and set `SESSION_COOKIE_SECURE=1`.
-- Restrict imports/exports and team/role management to head coach roles.
+4. Verify that the backend can query Firestore and save changes in a transaction:
+
+   ```bash
+   python -m scripts.firebase_setup check
+   ```
+
+### Deploy from the Cloud Run dashboard
+
+Use the same Google Cloud project as Firebase and enable billing. Push the code to GitHub before connecting the repository.
+
+1. In **IAM & Admin → Service Accounts**, create a runtime account such as `kinemathx-run` and grant it **Cloud Datastore User**. In **Secret Manager**, create a random Flask signing secret and grant that account **Secret Manager Secret Accessor** on the secret. [Service identity](https://docs.cloud.google.com/run/docs/configuring/services/service-identity) · [Secrets](https://docs.cloud.google.com/run/docs/configuring/services/secrets)
+2. In **Cloud Run → Services → Connect repository**, select **Cloud Build** and connect GitHub. Choose your deployment branch and **Dockerfile** as the build type. Select **Allow public access** so coaches and players can reach the app sign-in page. [Deploy from GitHub](https://docs.cloud.google.com/run/docs/continuous-deployment)
+3. In **Containers, Networking, Security**, select `kinemathx-run` as the service account. Under **Variables and Secrets**, enter the settings below. Turn on **Use HTTP/2 end-to-end** so the service can accept videos up to the app's 100 MiB limit. [HTTP/2 settings](https://docs.cloud.google.com/run/docs/configuring/http2) · [Request limits](https://docs.cloud.google.com/run/quotas)
+
+   | Setting | Value |
+   | --- | --- |
+   | `FIREBASE_PROJECT_ID` | Your Firebase project ID |
+   | `FIREBASE_API_KEY` | Your Firebase Web API key |
+   | `FLASK_ENV` | `production` |
+   | `SESSION_COOKIE_SECURE` | `1` |
+   | `SECRET_KEY` | Use **Reference a secret** to select the Flask signing secret |
+
+4. Set memory to **2 GiB** and use **instance-based billing** with a minimum of one instance so video processing can continue after uploads return. The running instance accrues charges while idle. Click **Create** and open the service URL once Cloud Run finishes building the repo. [Cloud Run billing](https://docs.cloud.google.com/run/docs/configuring/billing-settings)
+
+Coaches and players register with their own Firebase Authentication accounts. Coaches see their roster and requests. Players see their connection status and their own linked training records. Accounts from the old local login system need to register with Firebase. Local training history is separate from the new Firebase profiles.
+
+Firestore stores uploaded videos and generated files in chunks because each document has a 1 MiB size limit. Apply the binary field override in [`firestore.indexes.json`](firestore.indexes.json) if configuring production indexes. [Firestore limits](https://firebase.google.com/docs/firestore/quotas)
 
 ## Web app features (Coach Command Center)
 
 - **Dashboard & Analytics**
-  - Hero metrics (PBs, sessions, load in AU, ACWR risk flags) with tooltips explaining how load/readiness is calculated.
-  - Load/readiness help page (`/help/metrics`) linked throughout.
-  - Demo data preview is clearly labeled and removed once real sessions/athletes are added.
+  - Best marks, counts, load in AU, and workload flags calculated from saved sessions.
+  - Metric definitions on `/help/metrics`.
 - **Sessions & Logs**
   - Fast logging with templates (competition/technical/heavy), Save & Stay / Save & New, sticky recent fields.
   - Team-aware logs and filters; responsive mobile tables.
@@ -138,10 +165,9 @@ Data is stored in SQLite by default. Schema changes are applied automatically at
 - **Imports/Exports**
   - CSV roster import; session import; CSV export of sessions. Restricted to head coach.
 - **Weight Room**
-  - Daily plan, quick log, manual lift entry, and strength log table; demo notice clears with real data.
-- **ThrowAI (Forecasts)**
-  - Time-series forecasts per athlete/metric (throw distance, session load, etc.) with model selection (Holt/WLS/poly) and confidence (RMSE).
-  - Natural-language explanations of trends/magnitude; “How we calculate forecasts” link.
+  - Suggested workouts, manual and quick lift entry, and saved strength sets.
+- **Forecasts**
+  - Time-series projections per athlete and metric with the fitted model, trend, and fit error (RMSE).
 - **Reports**
   - Weekly PDF generation with team filters and window context; report status card; CLI summary refresh.
 - **Privacy & Health**
@@ -187,13 +213,11 @@ javelin forecast --athlete uday --metric throw_distance --format csv --to export
 
 The CLI reads environment variables using the `THROWS_TRACKER_` prefix (legacy `JAVELIN_TRACKER_` is still accepted):
 
-- `THROWS_TRACKER_DATA_DIR` – Base directory for app data (default: `<repo>/data`)
-- `THROWS_TRACKER_SESSIONS_FILE` – Override the exact JSON file path
+- `THROWS_TRACKER_WORKSPACE_ID` – Firestore workspace for CLI operations (default: `default`)
 - `THROWS_TRACKER_CONFIG` – Path to a TOML config with allowed events and ACWR thresholds
 - `THROWS_TRACKER_ROLE` – `coach` (default) or `athlete`
 - `THROWS_TRACKER_DEFAULT_ATHLETE` – Default athlete name/id in athlete mode
 - `THROWS_TRACKER_ENV` – `production` enables safeguards (e.g., blocking `seed` without `--allow-production`)
-- `THROWS_TRACKER_DB_FILE` – SQLite database file for athlete profile/log features
 
 Inspect the effective config with `javelin config`. See `javelin_tracker/config.py` and `docs/INSTALL.md` for details.
 
@@ -208,24 +232,22 @@ Inspect the effective config with `javelin config`. See `javelin_tracker/config.
 ## Demo sandbox & synthetic data
 
 - `scripts/generate_demo_data.py` creates deterministic demo logs (`demo/demo_sessions.{json,csv}`).
-- `javelin seed --source demo/demo_sessions.json --force` copies the synthetic data into `data/sessions.json`.
+- `javelin seed --source demo/demo_sessions.json --force` loads synthetic sessions into the configured Firestore workspace.
 - The Docker entrypoint accepts `THROWS_TRACKER_BOOTSTRAP_DEMO=1` (or legacy `JAVELIN_TRACKER_BOOTSTRAP_DEMO=1`) to seed the container automatically.
 
 More detailed instructions live in `docs/demo-sandbox.md`.
 
 ## Docker
 
-Build and run the ready-to-use image:
+Build the container for Cloud Run or local emulator testing.
 
 ```bash
-docker build -t throws-tracker .
-docker run --rm -it \
-  -e THROWS_TRACKER_BOOTSTRAP_DEMO=1 \
-  -v "$(pwd)/data:/data" \
-  throws-tracker summary
+docker build --platform linux/amd64 -t throws-tracker .
+docker run --rm --platform linux/amd64 -p 8000:8000 \
+  -e FIREBASE_PROJECT_ID=demo-kinemathx \
+  -e FIRESTORE_EMULATOR_HOST=host.docker.internal:8080 \
+  -e FIREBASE_AUTH_EMULATOR_HOST=host.docker.internal:9099 throws-tracker
 ```
-
-The container runs as a non-root `javelin` user and writes sessions to `/data` (mounted as a volume by default).
 
 ## Development
 

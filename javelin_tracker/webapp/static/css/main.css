@@ -566,6 +566,11 @@ select option { background: #1a1a1a; color: var(--text); }
 
 .forecast-section h5 { margin: 0 0 4px 0; }
 .forecast-section .muted { margin: 0; }
+.forecast-section.is-blocked {
+  border-style: dashed;
+  background: rgba(255,255,255,0.015);
+}
+.forecast-section.is-blocked h5 { color: var(--muted); }
 
 .forecast-table { width: 100%; border-collapse: collapse; font-family: 'SFMono-Regular', Consolas, Menlo, monospace; }
 .forecast-table th, .forecast-table td { padding: 6px 4px; text-align: left; border-bottom: 1px solid var(--border); }

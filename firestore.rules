@@ -1,0 +1,11 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Cloud Run IAM bypasses rules. Local Flask uses FIREBASE_BACKEND_EMAIL;
+    // publish the UID-specific rules from `python -m scripts.firebase_setup rules`.
+    match /kinemathx/backend/{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

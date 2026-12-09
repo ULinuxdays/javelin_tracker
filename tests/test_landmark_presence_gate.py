@@ -144,3 +144,79 @@ def test_pose_pipeline_errors_after_too_many_missing_frames(monkeypatch, tmp_pat
     assert report_path.exists()
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["video_id"] == "vid_missing"
+
+
+def test_pose_pipeline_continues_after_gap_if_earlier_frames_tracked(monkeypatch, tmp_path: Path) -> None:
+    from javelin_tracker.biomechanics.pose_estimation import pipeline
+
+    n_frames = 8
+    _fake_video_setup(monkeypatch, tmp_path, n_frames=n_frames)
+    video = tmp_path / "vid.mp4"
+    video.write_bytes(b"dummy")
+    monkeypatch.setenv("THROWS_TRACKER_POSE_MAX_CONSECUTIVE_MISSING_FRAMES", "2")
+
+    class FakeDetector:
+        def __init__(self):
+            self.count = 0
+            self.resets = 0
+
+        def process_frame(self, frame, *, timestamp_ms=None):
+            idx = self.count
+            self.count += 1
+            if idx >= 5:
+                landmarks = [(0.0, 0.0, 0.0, 0.0) for _ in range(33)]
+                conf = 0.0
+            else:
+                landmarks = [(0.4, 0.4, 0.0, 1.0) for _ in range(33)]
+                landmarks[POSE_LANDMARKS["left_shoulder"]] = (0.55, 0.35, 0.0, 1.0)
+                landmarks[POSE_LANDMARKS["right_shoulder"]] = (0.35, 0.35, 0.0, 1.0)
+                conf = 1.0
+            return {
+                "frame_idx": idx,
+                "timestamp": 0.0,
+                "landmarks": landmarks,
+                "hands_data": {"left": [], "right": []},
+                "pose_confidence_avg": conf,
+            }
+
+        def reset_tracking_state(self, *, recreate: bool = False):
+            self.resets += 1
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pipeline, "PoseDetector", FakeDetector)
+    monkeypatch.setattr(pipeline, "smooth_landmarks", lambda coords_array, **_: coords_array)
+    monkeypatch.setattr(
+        pipeline,
+        "kalman_smooth_landmarks",
+        lambda coords, conf, **_: np.nan_to_num(np.asarray(coords, dtype=float), nan=0.0),
+    )
+    monkeypatch.setattr(pipeline, "one_euro_smooth_landmarks", lambda coords, *a, **k: coords)
+    monkeypatch.setattr(pipeline, "fill_low_confidence_landmarks", lambda coords, conf, **_: coords)
+    monkeypatch.setattr(pipeline, "bone_length_outlier_mask", lambda *a, **k: np.zeros((n_frames, 33), dtype=bool))
+    monkeypatch.setattr(pipeline, "joint_displacement_outlier_mask", lambda *a, **k: np.zeros((n_frames, 33), dtype=bool))
+
+    detector = FakeDetector()
+    p = pipeline.PosePipeline(detector=detector)
+    result = p.process_video(video, "vid_gap", tmp_path)
+    assert result["status"] == "success"
+    assert detector.resets >= 1
+    payload = json.loads(Path(result["output_path"]).read_text(encoding="utf-8"))
+    assert len(payload["frames"]) == n_frames
+    assert payload["processing_stats"]["max_missing_streak"] >= 2
+
+
+def test_sanitize_landmarks_rejects_corner_collapse() -> None:
+    from javelin_tracker.biomechanics.pose_estimation.pipeline import _sanitize_landmarks
+
+    piled = [(0.01, 0.02, 0.0, 0.9) for _ in range(33)]
+    out, present, _sane, info = _sanitize_landmarks(piled)
+    assert present is False
+    assert info.get("corner_collapse") is True
+    assert all(conf == 0.0 for *_, conf in out)
+
+    athlete = [(0.35 + (i % 5) * 0.05, 0.30 + (i % 6) * 0.04, 0.0, 0.9) for i in range(33)]
+    _out, present, _sane, info = _sanitize_landmarks(athlete)
+    assert present is True
+    assert not info.get("corner_collapse")

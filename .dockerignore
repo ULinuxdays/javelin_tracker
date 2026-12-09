@@ -12,3 +12,6 @@ export
 .pytest_cache
 .ruff_cache
 docs
+.env
+.env.*
+secrets/

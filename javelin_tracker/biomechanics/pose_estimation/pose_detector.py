@@ -16,6 +16,7 @@ when VIDEO mode tracking is unreliable).
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 import threading
@@ -27,6 +28,53 @@ from typing import Dict, List, Tuple
 import cv2
 import numpy as np
 
+_GPU_INIT_FAIL_TOKENS = (
+    "gpu",
+    "opengl",
+    "open gl",
+    "egl",
+    "gl context",
+    "gl_context",
+    "metal",
+    "delegate",
+    "calculatorgraph",
+)
+
+
+def configure_mediapipe_runtime(*, platform: str | None = None) -> None:
+    """Avoid MediaPipe GPU/OpenGL init on platforms where it routinely fails.
+
+    macOS Python wheels often try to create an OpenGL/EGL context during
+    PoseLandmarker construction and abort even when CPU inference would work.
+    Force CPU before the native library loads.
+    """
+    plat = (platform or sys.platform).lower()
+    if plat == "darwin" or plat.startswith("macos"):
+        os.environ.setdefault("MEDIAPIPE_DISABLE_GPU", "1")
+
+
+def looks_like_gpu_init_failure(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return any(token in message for token in _GPU_INIT_FAIL_TOKENS)
+
+
+def pose_landmarker_base_option_kwargs(model_path: str | Path, *, force_cpu: bool = True) -> dict[str, object]:
+    """Build BaseOptions kwargs, preferring the CPU delegate when available."""
+    kwargs: dict[str, object] = {"model_asset_path": str(model_path)}
+    if not force_cpu:
+        return kwargs
+    try:
+        from mediapipe.tasks.python.core.base_options import BaseOptions
+    except Exception:
+        return kwargs
+    delegate_enum = getattr(BaseOptions, "Delegate", None)
+    cpu = getattr(delegate_enum, "CPU", None) if delegate_enum is not None else None
+    if cpu is not None:
+        kwargs["delegate"] = cpu
+    return kwargs
+
+
+configure_mediapipe_runtime()
 try:
     import mediapipe as mp
 except ImportError:  # Optional dependency; required only for pose inference.
@@ -43,6 +91,54 @@ LandmarkTuple = Tuple[float, float, float, float]
 
 _SEGMENTATION_CHANNEL_MISMATCH_WARNED = False
 _SEGMENTATION_PY312_DISABLED_WARNED = False
+
+_CORNER_POINTS = ((0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0))
+
+
+def landmarks_collapse_to_corner(
+    landmarks: List[LandmarkTuple] | None,
+    *,
+    min_conf: float = 0.01,
+) -> bool:
+    """True when a 'pose' is a failed detection piled into an image corner.
+
+    MediaPipe often reports leftover visibility on (0,0)/(1,1) clusters after a
+    miss; treating those as real joints makes the overlay scuttle off-frame.
+    """
+    if not landmarks:
+        return False
+    points: list[tuple[float, float]] = []
+    for item in landmarks:
+        try:
+            x, y, _z, conf = item
+        except Exception:
+            continue
+        if not (np.isfinite(x) and np.isfinite(y) and np.isfinite(conf)):
+            continue
+        if float(conf) <= float(min_conf):
+            continue
+        points.append((float(x), float(y)))
+    if len(points) < 4:
+        return False
+
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    area = max(0.0, (max_x - min_x) * (max_y - min_y))
+    center = ((min_x + max_x) * 0.5, (min_y + max_y) * 0.5)
+    dist_corner = min(
+        ((center[0] - cx) ** 2 + (center[1] - cy) ** 2) ** 0.5 for cx, cy in _CORNER_POINTS
+    )
+    near_corner = 0
+    for x, y in points:
+        if min(((x - cx) ** 2 + (y - cy) ** 2) ** 0.5 for cx, cy in _CORNER_POINTS) <= 0.08:
+            near_corner += 1
+    if near_corner / len(points) >= 0.7:
+        return True
+    if area < 0.004 and dist_corner < 0.15:
+        return True
+    return False
 
 
 class PoseDetector:
@@ -276,6 +372,11 @@ class PoseDetector:
                     pass
 
             try:
+                # MediaPipe 0.10.31 can abort when numpy_view() copies a padded
+                # float mask. Fall back to landmarks for this frame and keep
+                # masks from being paired with the wrong pose candidate.
+                if not mask_img.is_contiguous():
+                    return []
                 arr = mask_img.numpy_view()
             except Exception:
                 continue
@@ -914,17 +1015,34 @@ class PoseDetector:
         min_track = _env_conf("POSE_MIN_TRACKING_CONFIDENCE", 0.5)
         output_segmentation = bool(self._segmentation_enabled())
 
-        options = PoseLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(model_path)),
-            running_mode=RunningMode.VIDEO,
-            num_poses=num_poses,
-            min_pose_detection_confidence=min_det,
-            min_pose_presence_confidence=min_presence,
-            min_tracking_confidence=min_track,
-            output_segmentation_masks=output_segmentation,
-        )
+        def _options(*, force_cpu: bool) -> object:
+            return PoseLandmarkerOptions(
+                base_options=BaseOptions(**pose_landmarker_base_option_kwargs(model_path, force_cpu=force_cpu)),
+                running_mode=RunningMode.VIDEO,
+                num_poses=num_poses,
+                min_pose_detection_confidence=min_det,
+                min_pose_presence_confidence=min_presence,
+                min_tracking_confidence=min_track,
+                output_segmentation_masks=output_segmentation,
+            )
+
+        # macOS GPU/OpenGL init is unreliable; always start on CPU there.
+        prefer_cpu = sys.platform == "darwin" or bool(os.environ.get("MEDIAPIPE_DISABLE_GPU"))
         self._landmarker_running_mode = "VIDEO"
-        return PoseLandmarker.create_from_options(options)
+        try:
+            return PoseLandmarker.create_from_options(_options(force_cpu=prefer_cpu))
+        except TypeError:
+            logger.warning("PoseLandmarker BaseOptions rejected CPU delegate; creating without an explicit delegate.")
+            return PoseLandmarker.create_from_options(_options(force_cpu=False))
+        except Exception as exc:
+            if prefer_cpu or not looks_like_gpu_init_failure(exc):
+                raise
+            logger.warning(
+                "MediaPipe GPU/OpenGL initialisation failed (%s); retrying PoseLandmarker on CPU.",
+                exc,
+            )
+            configure_mediapipe_runtime()
+            return PoseLandmarker.create_from_options(_options(force_cpu=True))
 
     def process_frame(self, frame: np.ndarray, *, timestamp_ms: int | float | None = None) -> Dict[str, object]:
         """Run pose estimation on a BGR frame and return landmarks and metadata.
@@ -1095,40 +1213,51 @@ class PoseDetector:
                     self._prev_pose_center = center
 
             # Update ROI for the next frame using the full-frame landmarks.
+            # Do not zoom into a failed/corner detection — that is what sends
+            # subsequent joints scuttling to the edge of the frame.
             if self._roi_enabled():
-                proposed = None
-                if seg_bbox is not None:
-                    proposed = self._propose_roi_from_bbox(seg_bbox, full_width=full_w, full_height=full_h)
-                if proposed is None:
-                    proposed = self._propose_roi_from_landmarks(pose_landmarks, full_width=full_w, full_height=full_h)
-                if proposed is not None:
-                    # Lower default alpha => ROI follows fast throws better (still smoothable via env).
-                    alpha = 0.45
-                    env_alpha = get_env("POSE_ROI_SMOOTHING")
-                    if env_alpha:
-                        try:
-                            alpha = float(env_alpha)
-                        except Exception:
-                            pass
-                    alpha = float(np.clip(alpha, 0.0, 0.95))
-
+                usable_for_roi = bool(pose_landmarks) and not landmarks_collapse_to_corner(pose_landmarks)
+                if usable_for_roi:
+                    avg_for_roi = self._compute_average_confidence(pose_landmarks)
+                    usable_for_roi = bool(np.isfinite(avg_for_roi) and avg_for_roi >= 0.20)
+                if not usable_for_roi:
                     with self._lock:
-                        if self._roi is None:
-                            self._roi = proposed
-                        else:
-                            ox0, oy0, ox1, oy1 = self._roi
-                            px0, py0, px1, py1 = proposed
-                            nx0 = int(round(alpha * ox0 + (1.0 - alpha) * px0))
-                            ny0 = int(round(alpha * oy0 + (1.0 - alpha) * py0))
-                            nx1 = int(round(alpha * ox1 + (1.0 - alpha) * px1))
-                            ny1 = int(round(alpha * oy1 + (1.0 - alpha) * py1))
-                            nx0 = max(0, min(nx0, full_w - 1))
-                            ny0 = max(0, min(ny0, full_h - 1))
-                            nx1 = max(nx0 + 1, min(nx1, full_w))
-                            ny1 = max(ny0 + 1, min(ny1, full_h))
-                            self._roi = (nx0, ny0, nx1, ny1)
+                        self._roi = None
+                        self._prev_pose_center = None
+                else:
+                    proposed = None
+                    if seg_bbox is not None:
+                        proposed = self._propose_roi_from_bbox(seg_bbox, full_width=full_w, full_height=full_h)
+                    if proposed is None:
+                        proposed = self._propose_roi_from_landmarks(pose_landmarks, full_width=full_w, full_height=full_h)
+                    if proposed is not None:
+                        # Lower default alpha => ROI follows fast throws better (still smoothable via env).
+                        alpha = 0.45
+                        env_alpha = get_env("POSE_ROI_SMOOTHING")
+                        if env_alpha:
+                            try:
+                                alpha = float(env_alpha)
+                            except Exception:
+                                pass
+                        alpha = float(np.clip(alpha, 0.0, 0.95))
 
-        if not pose_landmarks:
+                        with self._lock:
+                            if self._roi is None:
+                                self._roi = proposed
+                            else:
+                                ox0, oy0, ox1, oy1 = self._roi
+                                px0, py0, px1, py1 = proposed
+                                nx0 = int(round(alpha * ox0 + (1.0 - alpha) * px0))
+                                ny0 = int(round(alpha * oy0 + (1.0 - alpha) * py0))
+                                nx1 = int(round(alpha * ox1 + (1.0 - alpha) * px1))
+                                ny1 = int(round(alpha * oy1 + (1.0 - alpha) * py1))
+                                nx0 = max(0, min(nx0, full_w - 1))
+                                ny0 = max(0, min(ny0, full_h - 1))
+                                nx1 = max(nx0 + 1, min(nx1, full_w))
+                                ny1 = max(ny0 + 1, min(ny1, full_h))
+                                self._roi = (nx0, ny0, nx1, ny1)
+
+        if not pose_landmarks or landmarks_collapse_to_corner(pose_landmarks):
             pose_landmarks = [(0.0, 0.0, 0.0, 0.0) for _ in range(33)]
 
         pose_confidence_avg = self._compute_average_confidence(pose_landmarks)
@@ -1379,12 +1508,44 @@ class PoseDetector:
         total_confidence = sum(lm[3] for lm in landmarks)
         return total_confidence / len(landmarks)
 
+    def reset_tracking_state(self, *, recreate: bool = False) -> None:
+        """Clear temporal tracker state so pose can be re-acquired after a gap.
+
+        After a sustained miss, MediaPipe VIDEO mode and the ROI crop can lock
+        onto a stale location (often a corner). Reset timestamps, ROI, and
+        optionally recreate the Tasks landmarker.
+        """
+        with self._lock:
+            self._last_video_ts = -1
+            self._roi = None
+            self._prev_pose_center = None
+            if self._simple_tracker is not None:
+                try:
+                    self._simple_tracker.reset()
+                except Exception as exc:
+                    logger.warning("Simple tracker reset failed: %s", exc)
+            if recreate and self._backend == "pose_landmarker":
+                try:
+                    if self._landmarker is not None:
+                        self._landmarker.close()
+                except Exception:
+                    pass
+                self._landmarker = self._create_pose_landmarker()
+                logger.info("Recreated PoseLandmarker after tracking gap.")
+
     def close(self) -> None:
         """Release MediaPipe model resources."""
         with self._lock:
             if self._closed:
                 return
-            if self._backend == "holistic":
+            if self._backend == "simple":
+                if self._simple_tracker is not None:
+                    try:
+                        self._simple_tracker.close()
+                    except Exception:
+                        pass
+                    self._simple_tracker = None
+            elif self._backend == "holistic":
                 if self._holistic is not None:
                     self._holistic.close()
                     self._holistic = None

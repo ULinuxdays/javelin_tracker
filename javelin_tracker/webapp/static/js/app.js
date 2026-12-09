@@ -1,6 +1,7 @@
 const state = {
   group: 'week',
   summary: null,
+  summaryRequest: null,
   sessions: [],
   chart: null,
   summaryTab: 'all',
@@ -21,6 +22,7 @@ const controllers = {
   dashboard: initDashboard,
   sessions: initSessions,
   logs: initLogs,
+  player_logs: () => {},
   biomechanics: initBiomechanicsLab,
   analytics: initAnalytics,
   athletes: initAthletes,
@@ -48,14 +50,17 @@ async function ensureAthletes(force = false) {
   }
 }
 
-async function ensureTeams(force = false) {
-  if (!force && state.teams.length) {
+async function ensureTeams() {
+  if (state.teams.length) {
     populateTeamFields();
     return state.teams;
   }
   try {
     const response = await fetch('/api/teams');
     const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error || 'Unable to load teams.');
+    }
     state.teams = data.teams || [];
     populateTeamFields();
     return state.teams;
@@ -69,7 +74,10 @@ async function ensureTeams(force = false) {
 function populateAthleteFields() {
   const selectOptions =
     '<option value="">Select athlete</option>' +
-    state.athletes.map((athlete) => `<option value="${athlete.name}">${athlete.name}</option>`).join('');
+    state.athletes.map((athlete) => {
+      const name = escapeHtml(athlete.name);
+      return `<option value="${name}">${name}</option>`;
+    }).join('');
   document.querySelectorAll('[data-athlete-select]').forEach((element) => {
     element.innerHTML = selectOptions;
     element.disabled = state.athletes.length === 0;
@@ -77,7 +85,7 @@ function populateAthleteFields() {
   const datalist = document.getElementById('athleteOptions');
   if (datalist) {
     datalist.innerHTML = state.athletes
-      .map((athlete) => `<option value="${athlete.name}"></option>`)
+      .map((athlete) => `<option value="${escapeHtml(athlete.name)}"></option>`)
       .join('');
   }
 }
@@ -101,13 +109,13 @@ function renderAthletesTable() {
     .map(
       (athlete) => `
         <tr data-athlete-id="${athlete.id}">
-          <td>${athlete.name}</td>
-          <td>${athlete.team || 'Unassigned'}</td>
-          <td>${athlete.height_cm ?? '—'}</td>
-          <td>${athlete.weight_kg ?? '—'}</td>
-          <td>${athlete.bmi != null ? formatNumber(athlete.bmi, 1) : '—'}</td>
-          <td>${athlete.bench_1rm_kg != null ? formatNumber(athlete.bench_1rm_kg, 1) + ' kg' : '—'}</td>
-          <td>${athlete.squat_1rm_kg != null ? formatNumber(athlete.squat_1rm_kg, 1) + ' kg' : '—'}</td>
+          <td data-label="Name"><button class="link-button" type="button">${escapeHtml(athlete.name)}</button></td>
+          <td data-label="Team">${escapeHtml(athlete.team || 'Unassigned')}</td>
+          <td data-label="Height (cm)">${athlete.height_cm ?? '—'}</td>
+          <td data-label="Weight (kg)">${athlete.weight_kg ?? '—'}</td>
+          <td data-label="BMI">${athlete.bmi != null ? formatNumber(athlete.bmi, 1) : '—'}</td>
+          <td data-label="Bench 1RM">${athlete.bench_1rm_kg != null ? formatNumber(athlete.bench_1rm_kg, 1) + ' kg' : '—'}</td>
+          <td data-label="Squat 1RM">${athlete.squat_1rm_kg != null ? formatNumber(athlete.squat_1rm_kg, 1) + ' kg' : '—'}</td>
         </tr>
       `
     )
@@ -119,6 +127,9 @@ function renderAthletesTable() {
       const athlete = state.athletes.find((a) => a.id === id);
       if (athlete) {
         fillAthleteForm(athlete);
+        if (window.matchMedia('(max-width: 720px)').matches) {
+          document.getElementById('athleteForm')?.scrollIntoView({ block: 'start' });
+        }
       }
     });
   });
@@ -128,7 +139,7 @@ function renderAthletesTable() {
     const previous = selectField.value;
     selectField.innerHTML =
       '<option value="">Select athlete</option>' +
-      state.athletes.map((athlete) => `<option value="${athlete.id}">${athlete.name}</option>`).join('');
+      state.athletes.map((athlete) => `<option value="${athlete.id}">${escapeHtml(athlete.name)}</option>`).join('');
     let selected = state.athletes.find((a) => String(a.id) === previous);
     if (!selected && state.athletes.length) {
       selected = state.athletes[0];
@@ -209,6 +220,13 @@ async function saveAthleteProfile(formData) {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
+  const menuToggle = document.getElementById('workspaceMenuToggle');
+  if (menuToggle) {
+    document.body.classList.add('workspace-menu-ready');
+    menuToggle.addEventListener('click', () => {
+      menuToggle.setAttribute('aria-expanded', String(menuToggle.getAttribute('aria-expanded') !== 'true'));
+    });
+  }
   if (!page || !(page in controllers)) {
     return;
   }
@@ -224,9 +242,12 @@ function bindCommonInteractions() {
       }
       document
         .querySelectorAll('[data-summary-toggle]')
-        .forEach((el) => el.classList.toggle('active', el === button));
+        .forEach((el) => {
+          el.classList.toggle('active', el === button);
+          el.setAttribute('aria-pressed', String(el === button));
+        });
       state.group = button.dataset.summaryToggle;
-      await loadSummary();
+      await Promise.all([loadSummary(), refreshCliSummary()]);
     });
   });
 
@@ -262,6 +283,13 @@ function bindCommonInteractions() {
       state.teamFilter = filter.value || 'all';
       renderSessionsTable();
       renderTimeline();
+      if (page === 'dashboard') {
+        renderDashboardRecentSessions();
+        loadSummary();
+      }
+      if (page === 'athletes') {
+        renderAthletesTable();
+      }
     });
   });
 
@@ -328,7 +356,7 @@ function bindCommonInteractions() {
           if (teamField && keep.team) teamField.value = keep.team;
           if (eventField && keep.event) eventField.value = keep.event;
           prefillWeekday(new Date().getDay());
-          focusFirstField(form);
+          form.querySelector('[data-logged-athlete-select]')?.focus();
         } else {
           showToast('Session saved and analytics refreshed.', 'success');
         }
@@ -482,15 +510,6 @@ function bindCommonInteractions() {
   if (prefillMonday) {
     prefillMonday.addEventListener('click', () => prefillWeekday(1));
   }
-  const reportDownload = document.getElementById('reportDownload');
-  if (reportDownload) {
-    reportDownload.addEventListener('click', () => handleReportAction('download'));
-  }
-  const reportEmail = document.getElementById('reportEmail');
-  if (reportEmail) {
-    reportEmail.addEventListener('click', () => handleReportAction('email'));
-  }
-
   const rosterImportForm = document.getElementById('rosterImportForm');
   if (rosterImportForm) {
     rosterImportForm.addEventListener('submit', async (event) => {
@@ -506,37 +525,11 @@ function bindCommonInteractions() {
       await loadSessions();
     });
   }
-
-  const teamForm = document.getElementById('teamForm');
-  if (teamForm) {
-    teamForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const formData = new FormData(teamForm);
-      const name = formData.get('name');
-      if (!name) return;
-      try {
-        const response = await fetch('/api/teams', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name }),
-        });
-        const data = await response.json();
-        if (!response.ok) {
-          throw new Error(data.error || 'Unable to create team.');
-        }
-        showToast(`Created team ${name}.`);
-        teamForm.reset();
-        await ensureTeams(true);
-      } catch (error) {
-        showToast(error.message || 'Unable to create team.');
-      }
-    });
-  }
 }
 
 async function initDashboard() {
+  if (!document.getElementById('dashboardData')) return;
   await Promise.all([loadSummary(), loadSessions(), ensureTeams()]);
-  initOnboardingTour();
 }
 
 async function initSessions() {
@@ -547,11 +540,10 @@ async function initSessions() {
     dateInput.value = formatInputDate(today);
   }
   applyLastSelections();
-  focusFirstField(document.getElementById('sessionForm'));
 }
 
 async function initLogs() {
-  await Promise.all([loadSummary(), loadSessions(), loadStrengthLogs(), ensureAthletes(), ensureTeams()]);
+  await Promise.all([loadSessions(), loadStrengthLogs(), ensureAthletes(), ensureTeams()]);
   renderStrengthLogs();
 }
 
@@ -561,7 +553,7 @@ async function initAnalytics() {
 }
 
 async function initTraining() {
-  await Promise.all([loadSummary(), loadSessions(), ensureAthletes(), ensureTeams()]);
+  await ensureAthletes();
 }
 
 async function initReports() {
@@ -577,8 +569,8 @@ async function initReports() {
   }
 }
 
-async function initBiomechanicsLab() {
-  await Promise.all([ensureAthletes()]);
+function initBiomechanicsLab() {
+  void ensureAthletes();
 
   const dropzone = document.getElementById('biomechDropzone');
   const browseButton = document.getElementById('biomechBrowseButton');
@@ -599,6 +591,8 @@ async function initBiomechanicsLab() {
   const manualPanel = document.getElementById('manualMarkerPanel');
   const manualVideo = document.getElementById('manualMarkerVideo');
   const manualCanvas = document.getElementById('manualMarkerCanvas');
+  const manualPlay = document.getElementById('manualMarkerPlay');
+  const manualSeek = document.getElementById('manualMarkerSeek');
   const manualSelect = document.getElementById('manualMarkerSelect');
   const manualSaveFrameBtn = document.getElementById('manualMarkerSaveFrame');
   const manualClearBtn = document.getElementById('manualMarkerClear');
@@ -618,7 +612,7 @@ async function initBiomechanicsLab() {
     'right_ankle',
   ];
 
-  if (!dropzone || !fileInput || !analyzeButton || !resetButton || !athleteInput || !dateInput || !selectedFileLabel) {
+  if (!dropzone || !fileInput || !analyzeButton || !resetButton || !athleteInput || !dateInput || !bestInput || !selectedFileLabel) {
     return;
   }
 
@@ -633,15 +627,17 @@ async function initBiomechanicsLab() {
   let busy = false;
   let currentSessionId = null;
   let currentJobId = null;
+  let preparingMarkers = false;
   let progressTimer = null;
   let progressPollToken = 0;
-  let manualFrames = [];
-  let manualLandmarks = Array.from({ length: manualJointOrder.length }, () => null);
+  const manualFrames = new Map();
+  const emptyLandmarks = () => Array(manualJointOrder.length).fill(null);
+  let manualLandmarks = emptyLandmarks();
   let manualFpsGuess = 30;
 
   function clearProgressTimer() {
     if (progressTimer) {
-      window.clearInterval(progressTimer);
+      window.clearTimeout(progressTimer);
       progressTimer = null;
     }
   }
@@ -677,8 +673,10 @@ async function initBiomechanicsLab() {
 
   function updateControls() {
     const fileOk = Boolean(selectedFile);
-    analyzeButton.disabled = busy || !fileOk;
+    analyzeButton.disabled = busy || preparingMarkers || !fileOk;
     resetButton.disabled = busy || (!selectedFile && !currentSessionId);
+    if (browseButton) browseButton.disabled = busy || preparingMarkers;
+    if (manualModeCheckbox) manualModeCheckbox.disabled = busy || preparingMarkers;
     analyzeButton.textContent = busy ? 'Analyzing…' : defaultAnalyzeLabel;
   }
 
@@ -699,14 +697,20 @@ async function initBiomechanicsLab() {
     selectedFile = null;
     currentSessionId = null;
     currentJobId = null;
-    manualFrames = [];
-    manualLandmarks = Array.from({ length: 33 }, () => null);
+    preparingMarkers = false;
+    manualFrames.clear();
+    manualLandmarks = emptyLandmarks();
     setSelectedFile(null);
     fileInput.value = '';
     hideProgress();
     if (sessionLink) sessionLink.innerHTML = '';
     if (resultsPanel) resultsPanel.style.display = 'none';
     if (manualPanel) manualPanel.style.display = 'none';
+    if (manualVideo) {
+      manualVideo.pause();
+      manualVideo.removeAttribute('src');
+      manualVideo.load();
+    }
     if (viewerRoot) {
       viewerRoot.dataset.sessionId = '';
       viewerRoot.dataset.athleteName = '';
@@ -759,18 +763,20 @@ async function initBiomechanicsLab() {
   function startProgressPolling(sessionId) {
     clearProgressTimer();
     const token = (progressPollToken += 1);
+    let errors = 0;
 
-    const tick = async () => {
-      if (token !== progressPollToken) return;
+    async function tick() {
+      const query = currentJobId ? `?job_id=${encodeURIComponent(currentJobId)}` : '';
       try {
-        const response = await fetch(`/api/sessions/${sessionId}/biomechanics/progress`);
+        const response = await fetch(`/api/sessions/${sessionId}/biomechanics/progress${query}`);
         const data = await response.json();
-        if (token !== progressPollToken || String(currentSessionId || '') !== String(sessionId || '')) {
-          return;
-        }
+        if (token !== progressPollToken) return;
         if (!response.ok) {
+          if (response.status >= 500) throw new Error(data.error);
+          finishProgress(data.error || 'Could not check the analysis.');
           return;
         }
+        errors = 0;
 
         const pctRaw = Number(data?.percent_complete);
         const pct = Number.isFinite(pctRaw) ? Math.max(0, Math.min(100, pctRaw)) : 0;
@@ -787,29 +793,44 @@ async function initBiomechanicsLab() {
                 : `Processing… ${pct.toFixed(0)}%`;
         setProgress(label, status === 'complete' ? 100 : mapped);
 
-        if (status === 'complete') {
-          clearProgressTimer();
-          busy = false;
-          updateControls();
-          showToast('Biomechanics analysis complete.', 'success');
+        if (status === 'complete' || status === 'error' || status === 'failed') {
+          finishProgress(status === 'complete' ? '' : data?.error_message || 'Biomechanics processing failed.');
+          return;
         }
-
-        if (status === 'error') {
-          clearProgressTimer();
-          busy = false;
-          updateControls();
-          const msg = data?.error_message || 'Biomechanics processing failed.';
-          showToast(msg, 'error');
-          setProgress(`Failed: ${msg}`, 100);
+      } catch {
+        if (token !== progressPollToken) return;
+        errors += 1;
+        if (errors >= 4) {
+          finishProgress('Could not check progress. Open session details to check again.');
+          return;
         }
-      } catch (err) {
-        // Ignore transient poll errors.
       }
-    };
+      progressTimer = window.setTimeout(tick, 1500);
+    }
 
-    // Kick once immediately, then poll.
-    tick();
-    progressTimer = window.setInterval(tick, 1500);
+    void tick();
+  }
+
+  function finishProgress(error) {
+    busy = false;
+    updateControls();
+    setProgress(error || 'Analysis complete.', 100);
+    showToast(error || 'Biomechanics analysis complete.', error ? 'error' : 'success');
+  }
+
+  function showAnalysis(sessionId, athleteName) {
+    resultsPanel.style.display = 'block';
+    if (viewerRoot) {
+      viewerRoot.dataset.sessionId = sessionId;
+      viewerRoot.dataset.athleteName = athleteName;
+      const viewer = window.BiomechanicsViewer;
+      if (viewer?.mount) {
+        viewer.mount(viewerRoot, { sessionId, athleteName });
+      } else {
+        viewerRoot.textContent = 'The video viewer is loading. Use Open session details if it doesn’t appear.';
+      }
+    }
+    resultsPanel.scrollIntoView({ block: 'start' });
   }
 
   async function startAnalysis() {
@@ -828,7 +849,13 @@ async function initBiomechanicsLab() {
       return;
     }
 
-    const athleteName = (athleteInput.value || '').trim() || 'unassigned';
+    const athleteName = athleteInput.value.trim();
+    if (!athleteName) {
+      showToast('Enter the athlete’s name.', 'error');
+      athleteInput.focus();
+      return;
+    }
+    if (!bestInput.reportValidity()) return;
     const manualMode = Boolean(manualModeCheckbox?.checked);
 
     busy = true;
@@ -839,18 +866,15 @@ async function initBiomechanicsLab() {
     try {
       sessionLink && (sessionLink.textContent = 'Creating session…');
       const dateValue = (dateInput.value || '').trim();
-      const bestRaw = bestInput ? (bestInput.value || '').trim() : '';
-      const best = bestRaw ? Number(bestRaw) : 0;
       const payload = {
         athlete: athleteName,
         date: dateValue || undefined,
         event: 'javelin',
-        best: Number.isFinite(best) ? best : 0,
+        best: bestInput.valueAsNumber,
         throws: null,
         rpe: null,
         duration_minutes: 0,
         tags: 'biomechanics',
-        notes: 'Biomechanics video analysis session.',
       };
 
       const sessionResp = await fetch('/api/sessions', {
@@ -869,8 +893,12 @@ async function initBiomechanicsLab() {
       }
       currentSessionId = sessionId;
 
-      sessionLink &&
-        (sessionLink.innerHTML = `Session <a href="/sessions/${sessionId}">${sessionId}</a> · Uploading video…`);
+      if (sessionLink) {
+        const link = document.createElement('a');
+        link.href = `/sessions/${encodeURIComponent(sessionId)}`;
+        link.textContent = 'Open session details';
+        sessionLink.replaceChildren(link);
+      }
       setProgress('Uploading video…', 15);
 
       const formData = new FormData();
@@ -887,58 +915,30 @@ async function initBiomechanicsLab() {
 
       if (manualMode) {
         showToast('Video uploaded. Add manual markers to start analysis.', 'info');
-        sessionLink &&
-          (sessionLink.innerHTML = `Awaiting markers… <a href="/sessions/${sessionId}">Open session details</a>`);
+        preparingMarkers = true;
+        busy = false;
+        updateControls();
         setProgress('Awaiting manual markers…', 40);
-        if (manualPanel) {
-          manualPanel.style.display = 'block';
-          setupManualMarkerUi(sessionId, athleteName);
-        }
-        if (resultsPanel) resultsPanel.style.display = 'block';
+        resultsPanel.style.display = 'block';
+        setupManualMarkerUi(sessionId, uploadResp?.video_metadata);
+        manualPanel.scrollIntoView({ block: 'start' });
       } else {
         showToast('Video uploaded. Biomechanics processing started.', 'success');
-        sessionLink &&
-          (sessionLink.innerHTML = `Processing… <a href="/sessions/${sessionId}">Open session details</a>`);
         setProgress('Processing video…', 35);
-
-        if (resultsPanel) resultsPanel.style.display = 'block';
-        if (viewerRoot) {
-          viewerRoot.dataset.sessionId = sessionId;
-          viewerRoot.dataset.athleteName = athleteName;
-          if (window.BiomechanicsViewer && typeof window.BiomechanicsViewer.mount === 'function') {
-            window.BiomechanicsViewer.mount(viewerRoot, { sessionId, athleteName });
-          }
-        }
-
-        resultsPanel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        showAnalysis(sessionId, athleteName);
         startProgressPolling(sessionId);
       }
     } catch (error) {
       console.error(error);
       showToast(error.message || 'Unable to start biomechanics analysis.', 'error');
-      sessionLink && (sessionLink.textContent = '');
+      if (!currentSessionId && sessionLink) sessionLink.textContent = '';
       setProgress(`Error: ${error.message || 'Unable to start.'}`, 100);
       busy = false;
       updateControls();
     }
   }
 
-  function pickFile() {
-    fileInput.click();
-  }
-
-  browseButton?.addEventListener('click', (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    pickFile();
-  });
-  dropzone.addEventListener('click', pickFile);
-  dropzone.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      pickFile();
-    }
-  });
+  browseButton?.addEventListener('click', () => fileInput.click());
 
   athleteInput.addEventListener('input', updateControls);
   dateInput.addEventListener('change', updateControls);
@@ -977,7 +977,7 @@ async function initBiomechanicsLab() {
       event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length
         ? event.dataTransfer.files[0]
         : null;
-    if (!file) return;
+    if (!file || busy || preparingMarkers) return;
     setSelectedFile(file);
     updateControls();
   });
@@ -985,140 +985,205 @@ async function initBiomechanicsLab() {
   hideProgress();
   updateControls();
 
-  function resizeCanvasToVideo() {
-    if (!manualVideo || !manualCanvas) return;
-    manualCanvas.width = manualVideo.clientWidth || manualVideo.videoWidth || 640;
-    manualCanvas.height = manualVideo.clientHeight || manualVideo.videoHeight || 360;
+  function manualFrameIndex() {
+    return Math.round(manualVideo.currentTime * manualFpsGuess);
+  }
+
+  function manualImageBounds(width, height) {
+    const scale = Math.min(width / manualVideo.videoWidth, height / manualVideo.videoHeight);
+    const imageWidth = manualVideo.videoWidth * scale;
+    const imageHeight = manualVideo.videoHeight * scale;
+    return {
+      left: (width - imageWidth) / 2,
+      top: (height - imageHeight) / 2,
+      width: imageWidth,
+      height: imageHeight,
+    };
   }
 
   function drawManualMarkers() {
-    if (!manualCanvas || !manualVideo) return;
+    if (!preparingMarkers || !manualVideo.videoWidth) return;
+    const bounds = manualVideo.getBoundingClientRect();
+    const density = window.devicePixelRatio || 1;
+    manualCanvas.width = Math.round(bounds.width * density);
+    manualCanvas.height = Math.round(bounds.height * density);
     const ctx = manualCanvas.getContext('2d');
-    ctx.clearRect(0, 0, manualCanvas.width, manualCanvas.height);
-    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(0, 0, manualCanvas.width, manualCanvas.height);
-    manualLandmarks.forEach((pt, idx) => {
-      if (!pt) return;
-      const x = pt.x * manualCanvas.width;
-      const y = pt.y * manualCanvas.height;
+    ctx.scale(density, density);
+    const image = manualImageBounds(bounds.width, bounds.height);
+    manualLandmarks.forEach((point, idx) => {
+      if (!point) return;
+      const x = image.left + point.x * image.width;
+      const y = image.top + point.y * image.height;
       ctx.beginPath();
       ctx.fillStyle = '#00c2ff';
+      ctx.strokeStyle = '#101012';
       ctx.arc(x, y, 5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#0a2540';
-      ctx.font = '10px sans-serif';
-      const label = manualJointOrder[idx] || idx;
-      ctx.fillText(String(label), x + 6, y - 2);
+      ctx.stroke();
+      ctx.font = '12px sans-serif';
+      const label = manualJointOrder[idx].replace('_', ' ');
+      const textX = Math.max(3, Math.min(x + 8, bounds.width - ctx.measureText(label).width - 3));
+      const textY = Math.max(14, y - 8);
+      ctx.strokeText(label, textX, textY);
+      ctx.fillText(label, textX, textY);
     });
   }
 
-  function setupManualMarkerUi(sessionId, athleteName) {
-    currentSessionId = sessionId;
-    manualFrames = [];
-    manualLandmarks = Array.from({ length: 33 }, () => null);
-    if (!manualPanel || !manualVideo || !manualCanvas) return;
+  function updateManualControls() {
+    const canEdit = preparingMarkers && !busy && manualVideo.paused && !manualVideo.seeking && manualVideo.readyState >= 2;
+    const hasMarkers = manualLandmarks.some(Boolean);
+    manualClearBtn.disabled = !canEdit || !hasMarkers;
+    manualSaveFrameBtn.disabled = !canEdit || !hasMarkers;
+    manualSubmitBtn.disabled = busy || manualFrames.size === 0;
+    manualPlay.disabled = busy || !manualVideo.videoWidth;
+    manualSeek.disabled = busy || !Number.isFinite(manualVideo.duration);
+    manualPlay.textContent = manualVideo.paused ? 'Play' : 'Pause';
+  }
 
+  function setupManualMarkerUi(sessionId, metadata) {
+    manualFrames.clear();
+    manualLandmarks = emptyLandmarks();
+    manualFpsGuess = Number(metadata?.fps) > 0 ? Number(metadata.fps) : 30;
     manualPanel.style.display = 'block';
-    manualStatus && (manualStatus.textContent = 'Pause on a frame and click to place markers.');
-    manualVideo.src = `/api/sessions/${sessionId}/biomechanics/video`;
+    manualStatus.textContent = 'Pause or scrub to choose a frame.';
+    manualSeek.value = '0';
+    manualVideo.src = `/api/sessions/${encodeURIComponent(sessionId)}/biomechanics/video`;
+    updateManualControls();
+  }
+
+  if (manualPanel && manualVideo && manualCanvas && manualPlay && manualSeek) {
+    manualJointOrder.forEach((name, idx) => {
+      manualSelect.add(new Option(name.replace('_', ' '), String(idx)));
+    });
+
     manualVideo.addEventListener('loadedmetadata', () => {
-      resizeCanvasToVideo();
-      manualFpsGuess = 30;
+      if (Number.isFinite(manualVideo.duration)) manualSeek.max = String(manualVideo.duration);
+      manualSeek.step = String(1 / manualFpsGuess);
+      updateManualControls();
       drawManualMarkers();
     });
-    manualVideo.addEventListener('resize', () => {
-      resizeCanvasToVideo();
+    manualVideo.addEventListener('loadeddata', updateManualControls);
+    manualVideo.addEventListener('error', () => {
+      if (!preparingMarkers) return;
+      manualStatus.textContent = 'This browser could not play the video. Try an H.264 MP4 for manual markers.';
+      updateManualControls();
+    });
+    manualVideo.addEventListener('timeupdate', () => {
+      manualSeek.value = String(manualVideo.currentTime);
+    });
+    manualVideo.addEventListener('seeked', () => {
+      manualLandmarks = [...(manualFrames.get(manualFrameIndex())?.landmarks || emptyLandmarks())];
       drawManualMarkers();
+      updateManualControls();
+    });
+    manualVideo.addEventListener('play', () => {
+      manualLandmarks = emptyLandmarks();
+      drawManualMarkers();
+      updateManualControls();
+    });
+    manualVideo.addEventListener('pause', () => {
+      manualLandmarks = [...(manualFrames.get(manualFrameIndex())?.landmarks || emptyLandmarks())];
+      drawManualMarkers();
+      updateManualControls();
     });
 
-    window.addEventListener('resize', () => {
-      resizeCanvasToVideo();
-      drawManualMarkers();
-    });
-
-    if (manualSelect && manualSelect.options.length === 0) {
-      manualJointOrder.forEach((name, idx) => {
-        const opt = document.createElement('option');
-        opt.value = String(idx);
-        const pretty = name.replace('_', ' ');
-        opt.textContent = `${pretty}`;
-        manualSelect.appendChild(opt);
-      });
+    if ('ResizeObserver' in window) {
+      const observer = new ResizeObserver(drawManualMarkers);
+      observer.observe(manualVideo);
+    } else {
+      window.addEventListener('resize', drawManualMarkers);
     }
 
-    manualVideo.onclick = (event) => {
-      if (!manualSelect) return;
-      const rect = manualVideo.getBoundingClientRect();
-      const x = (event.clientX - rect.left) / rect.width;
-      const y = (event.clientY - rect.top) / rect.height;
-      const idx = Number(manualSelect.value || 0);
-      manualLandmarks[idx] = { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)), z: 0, c: 1 };
-      drawManualMarkers();
-      event.preventDefault();
-      event.stopPropagation();
-    };
-
-    if (manualClearBtn) manualClearBtn.onclick = () => {
-      manualLandmarks = Array.from({ length: manualJointOrder.length }, () => null);
-      drawManualMarkers();
-    };
-
-    if (manualSaveFrameBtn) manualSaveFrameBtn.onclick = () => {
-      const t = manualVideo?.currentTime || 0;
-      const frameIdx = Math.round(t * manualFpsGuess);
-      const framePayload = {
-        frame_idx: frameIdx,
-        timestamp_ms: t * 1000,
-        landmarks: manualLandmarks.map((pt) => (pt ? [pt.x, pt.y, pt.z || 0, pt.c || 1] : [0, 0, 0, 0])),
-      };
-      manualFrames.push(framePayload);
-      manualStatus && (manualStatus.textContent = `Saved frame ${frameIdx}. Total saved: ${manualFrames.length}.`);
-    };
-
-    if (manualSubmitBtn) manualSubmitBtn.onclick = async () => {
-      if (!manualFrames.length) {
-        showToast('Save at least one frame of markers first.', 'error');
+    manualPlay.addEventListener('click', async () => {
+      if (!manualVideo.paused) {
+        manualVideo.pause();
         return;
       }
-      manualStatus && (manualStatus.textContent = 'Uploading manual markers…');
+      try {
+        await manualVideo.play();
+      } catch {
+        manualStatus.textContent = 'This browser could not play the video. Try an H.264 MP4 for manual markers.';
+      }
+    });
+
+    manualSeek.addEventListener('input', () => {
+      manualVideo.pause();
+      manualVideo.currentTime = Number(manualSeek.value);
+    });
+
+    manualCanvas.addEventListener('click', (event) => {
+      if (busy || !manualVideo.videoWidth || manualVideo.readyState < 2 || manualVideo.seeking) return;
+      if (!manualVideo.paused) {
+        manualVideo.pause();
+        return;
+      }
+      const bounds = manualCanvas.getBoundingClientRect();
+      const image = manualImageBounds(bounds.width, bounds.height);
+      const x = (event.clientX - bounds.left - image.left) / image.width;
+      const y = (event.clientY - bounds.top - image.top) / image.height;
+      if (x < 0 || x > 1 || y < 0 || y > 1) return;
+      const idx = Number(manualSelect.value);
+      manualLandmarks[idx] = { x, y, z: 0, c: 1 };
+      const next = manualLandmarks.findIndex((point, index) => index > idx && !point);
+      if (next >= 0) manualSelect.selectedIndex = next;
+      drawManualMarkers();
+      updateManualControls();
+    });
+
+    manualClearBtn.addEventListener('click', () => {
+      manualFrames.delete(manualFrameIndex());
+      manualLandmarks = emptyLandmarks();
+      manualSelect.selectedIndex = 0;
+      manualStatus.textContent = `Frame cleared · ${manualFrames.size} saved.`;
+      drawManualMarkers();
+      updateManualControls();
+    });
+
+    manualSaveFrameBtn.addEventListener('click', () => {
+      const frameIdx = manualFrameIndex();
+      manualFrames.set(frameIdx, {
+        frame_idx: frameIdx,
+        timestamp_ms: manualVideo.currentTime * 1000,
+        landmarks: manualLandmarks.map((point) => point ? [point.x, point.y, point.z, point.c] : null),
+      });
+      manualStatus.textContent = `Frame saved · ${manualFrames.size} saved.`;
+      updateManualControls();
+    });
+
+    manualSubmitBtn.addEventListener('click', async () => {
+      if (busy || !manualFrames.size) return;
+      const sessionId = currentSessionId;
+      busy = true;
+      manualVideo.pause();
+      updateControls();
+      updateManualControls();
+      manualStatus.textContent = 'Submitting manual markers…';
       try {
         const payload = {
-          frames: manualFrames,
+          frames: [...manualFrames.values()],
           manual_joint_order: manualJointOrder,
-          video_metadata: {
-            width: manualVideo.videoWidth || manualCanvas.width,
-            height: manualVideo.videoHeight || manualCanvas.height,
-            fps: manualFpsGuess || 30,
-          },
+          video_metadata: { width: manualVideo.videoWidth, height: manualVideo.videoHeight, fps: manualFpsGuess },
         };
-        const resp = await fetch(`/api/sessions/${sessionId}/biomechanics/manual-landmarks`, {
+        const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/biomechanics/manual-landmarks`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
         const data = await resp.json();
-        if (!resp.ok) {
-          throw new Error(data?.error || 'Failed to submit markers');
-        }
-        currentJobId = data?.job_id;
-        showToast('Manual markers saved. Running analysis…', 'success');
-        setProgress('Processing manual markers…', 55);
+        if (!resp.ok) throw new Error(data.error || 'Could not submit markers.');
+        currentJobId = data.job_id;
+        preparingMarkers = false;
+        manualPanel.style.display = 'none';
+        setProgress('Analyzing manual markers…', 55);
+        showAnalysis(sessionId, athleteInput.value.trim());
         startProgressPolling(sessionId);
-        if (viewerRoot) {
-          viewerRoot.dataset.sessionId = sessionId;
-          viewerRoot.dataset.athleteName = athleteName;
-          if (window.BiomechanicsViewer && typeof window.BiomechanicsViewer.mount === 'function') {
-            window.BiomechanicsViewer.mount(viewerRoot, { sessionId, athleteName });
-          }
-        }
-        resultsPanel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      } catch (err) {
-        console.error(err);
-        showToast(err.message || 'Failed to submit manual markers.', 'error');
-        manualStatus && (manualStatus.textContent = err.message || 'Failed to submit.');
+      } catch (error) {
+        busy = false;
+        manualStatus.textContent = error.message || 'Could not submit markers.';
+        updateControls();
+        updateManualControls();
       }
-    };
+    });
   }
 }
 
@@ -1127,8 +1192,10 @@ async function initWeightRoom() {
 }
 
 async function initAthletes() {
+  const teamsReady = ensureTeams();
+  bindTeamForm(teamsReady);
   try {
-    const response = await fetch('/api/athletes/profiles');
+    const [response] = await Promise.all([fetch('/api/athletes/profiles'), teamsReady]);
     const data = await response.json();
     state.athletes = data.athletes || [];
     renderAthletesTable();
@@ -1157,32 +1224,94 @@ async function initAthletes() {
   }
 }
 
+function bindTeamForm(teamsReady) {
+  const form = document.getElementById('teamForm');
+  if (!form) return;
+
+  const button = form.querySelector('button[type="submit"]');
+  const status = document.getElementById('teamFormStatus');
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (button.disabled) return;
+    const name = form.elements.namedItem('name').value.trim();
+    if (!name) {
+      status.textContent = 'Team name is required.';
+      status.classList.add('field-error');
+      return;
+    }
+
+    button.disabled = true;
+    status.classList.remove('field-error');
+    status.textContent = 'Creating team…';
+    try {
+      await teamsReady;
+      const response = await fetch('/api/teams', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      if (response.redirected) {
+        throw new Error('Sign in again to create a team.');
+      }
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.team) {
+        throw new Error(data?.error || 'Unable to create team.');
+      }
+
+      const team = data.team;
+      if (!state.teams.some(({ id }) => id === team.id)) {
+        state.teams.push(team);
+        state.teams.sort((a, b) => a.name.localeCompare(b.name));
+      }
+      populateTeamFields();
+      form.reset();
+      status.textContent = `Team “${team.name}” is available in the Team menu.`;
+    } catch (error) {
+      status.textContent = error.message || 'Unable to create team.';
+      status.classList.add('field-error');
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 async function loadSummary() {
+  state.summaryRequest?.abort();
+  const request = new AbortController();
+  state.summaryRequest = request;
+  const params = new URLSearchParams({ group: state.group });
+  if (page === 'dashboard') params.set('team', state.teamFilter);
   try {
-    const response = await fetch(`/api/summary?group=${state.group}`);
+    const response = await fetch(`/api/summary?${params}`, { signal: request.signal });
+    if (!response.ok) throw new Error('Unable to load summary.');
     const data = await response.json();
+    if (request.signal.aborted) return;
     state.summary = data;
     renderStats();
     renderChart();
     renderSummaryTable();
     renderPersonalBests();
     renderRiskList();
-    renderTrainingIntel();
+    renderRiskList('trainingRiskList');
   } catch (error) {
+    if (request.signal.aborted) return;
     console.error(error);
     showToast('Unable to load summary.');
+    toggleChartPlaceholder(true, 'Unable to load performance history.');
+    renderDashboardStatus('Unable to load saved sessions.');
   }
 }
 
 async function loadSessions() {
   try {
     const response = await fetch('/api/sessions');
+    if (!response.ok) throw new Error('Unable to load sessions.');
     const data = await response.json();
     state.sessions = data.sessions || [];
     populateTimelineFilter();
     renderTimeline();
     renderSessionsTable();
-    updateHeroHighlights();
+    renderDashboardRecentSessions();
     renderTrainingTimeline();
     renderTagFocus();
     populateLoggedAthleteSelects();
@@ -1190,6 +1319,8 @@ async function loadSessions() {
   } catch (error) {
     console.error(error);
     showToast('Unable to load sessions.');
+    const recent = document.getElementById('dashboardRecentSessions');
+    if (recent) recent.innerHTML = '<li class="muted">Unable to load sessions.</li>';
   }
 }
 
@@ -1226,11 +1357,19 @@ function renderStats() {
   const avgRpe = totals.averageRpe != null ? formatNumber(totals.averageRpe, 1) : '--';
   const statAvgRpe = document.getElementById('statAvgRpe');
   if (statAvgRpe) {
-    statAvgRpe.textContent = `Avg RPE ${avgRpe}`;
+    statAvgRpe.textContent = avgRpe;
   }
   const statDateRange = document.getElementById('statDateRange');
-  if (statDateRange && totals.dateRange) {
-    statDateRange.textContent = `${totals.dateRange.start} → ${totals.dateRange.end}`;
+  if (statDateRange) {
+    const range = totals.dateRange;
+    if (!range) {
+      statDateRange.textContent = '';
+    } else {
+      const start = formatSessionDate(range.start);
+      statDateRange.textContent = range.start === range.end
+        ? start
+        : `${start} to ${formatSessionDate(range.end)}`;
+    }
   }
   const pb =
     state.summary.personalBest ||
@@ -1245,17 +1384,13 @@ function renderStats() {
   if (statPbDate) {
     statPbDate.textContent = pb ? `Set ${pb.date}` : 'Log a session to set a PB';
   }
-  const heroBest = document.getElementById('heroBest');
-  if (heroBest) {
-    heroBest.textContent = pb ? `${formatNumber(pb.best)} m` : '--';
-  }
   const heroPB = document.getElementById('heroPersonalBest');
   if (heroPB) {
-    heroPB.textContent = pb ? `${formatNumber(pb.best)} m` : '--';
+    heroPB.textContent = pb ? `${formatNumber(pb.best)} m` : '—';
   }
   const heroPBDate = document.getElementById('heroPersonalBestDate');
   if (heroPBDate) {
-    heroPBDate.textContent = pb ? pb.date : '--';
+    heroPBDate.textContent = pb ? `Set ${formatSessionDate(pb.date)}` : 'No mark recorded';
   }
   const heroSessions = document.getElementById('heroSessions');
   if (heroSessions) {
@@ -1265,97 +1400,120 @@ function renderStats() {
   if (heroLoad) {
     heroLoad.textContent = `${formatNumber(totals.load, 1)} AU`;
   }
-  renderReadinessSummary();
-  updateLoadRiskBanner();
+  const emptyMessage = state.teamFilter === 'all' ? 'No sessions logged yet.' : 'No sessions for this team.';
+  renderDashboardStatus(totals.sessions ? '' : emptyMessage);
+  renderSessionAverages();
+}
+
+function renderDashboardStatus(message) {
+  const status = document.getElementById('dashboardStatus');
+  const data = document.getElementById('dashboardData');
+  if (!status || !data) return;
+
+  status.textContent = message;
+  status.hidden = !message;
+  data.hidden = Boolean(message);
 }
 
 function renderChart() {
   const canvas = document.getElementById('performanceChart');
-  if (!state.summary || !canvas) {
-    toggleChartPlaceholder(true);
-    return;
-  }
+  if (!state.summary || !canvas) return;
+
+  state.chart?.destroy();
+  state.chart = null;
   const series = state.summary.series ?? [];
   if (!series.length) {
-    if (state.chart) {
-      state.chart.destroy();
-      state.chart = null;
-    }
-    toggleChartPlaceholder(true);
+    toggleChartPlaceholder(true, 'Log sessions to see performance trends.');
     return;
   }
-  toggleChartPlaceholder(false);
-  const labels = series.map((item) => item.label);
-  const mean = series.map((item) => item.meanBest);
-  const median = series.map((item) => item.medianBest);
-  const volume = series.map((item) => item.throws);
-  if (state.chart) {
-    state.chart.destroy();
+  if (!window.Chart) {
+    toggleChartPlaceholder(true, 'Chart unavailable. Session details are available in Logs.');
+    return;
   }
-  state.chart = new Chart(canvas, {
+
+  toggleChartPlaceholder(false);
+  const theme = getComputedStyle(canvas);
+  const axisColor = theme.getPropertyValue('--muted').trim();
+  const accent = theme.getPropertyValue('--accent').trim();
+  const comparison = theme.getPropertyValue('--subtle').trim();
+  state.chart = new window.Chart(canvas, {
     type: 'line',
     data: {
-      labels,
+      labels: series.map((item) => formatChartPeriod(item.label)),
       datasets: [
         {
-          label: 'Mean best',
-          data: mean,
-          borderColor: '#3b82f6',
-      backgroundColor: 'rgba(59, 130, 246, 0.15)',
-      tension: 0.4,
-      borderWidth: 2,
-      yAxisID: 'distance',
-    },
-    {
-      label: 'Median best',
-          data: median,
-          borderColor: '#22c55e',
-          backgroundColor: 'rgba(34, 197, 94, 0.18)',
-          tension: 0.4,
-      borderDash: [6, 6],
-      borderWidth: 2,
-      yAxisID: 'distance',
-    },
-    {
-      label: 'Throw volume (count)',
-      data: volume,
-      type: 'bar',
-      backgroundColor: 'rgba(249, 115, 22, 0.2)',
-      borderColor: '#f97316',
-      yAxisID: 'volume',
+          label: 'Mean best (m)',
+          data: series.map((item) => item.meanBest),
+          borderColor: accent,
+          backgroundColor: accent,
+          tension: 0.28,
+          borderWidth: 2,
+          pointRadius: 3,
+          yAxisID: 'distance',
+        },
+        {
+          label: 'Median best (m)',
+          data: series.map((item) => item.medianBest),
+          borderColor: comparison,
+          backgroundColor: comparison,
+          borderDash: [5, 5],
+          tension: 0.28,
+          borderWidth: 1.5,
+          pointRadius: 2,
+          yAxisID: 'distance',
+        },
+        {
+          label: 'Throws',
+          data: series.map((item) => item.throwVolume),
+          type: 'bar',
+          backgroundColor: theme.getPropertyValue('--red-border').trim(),
+          borderRadius: 4,
+          maxBarThickness: 38,
+          yAxisID: 'volume',
         },
       ],
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      animation: false,
       interaction: { mode: 'index', intersect: false },
       scales: {
         distance: {
           beginAtZero: true,
-          grid: { color: 'rgba(15,23,42,0.08)' },
-          ticks: { color: '#475569' },
-          title: { display: true, text: 'Best distance (m)', color: '#475569' },
+          grid: { color: theme.getPropertyValue('--border').trim() },
+          ticks: { color: axisColor, maxTicksLimit: 6 },
+          title: { display: true, text: 'Distance (m)', color: axisColor },
         },
         volume: {
           beginAtZero: true,
           position: 'right',
           grid: { display: false },
-          ticks: { color: '#475569' },
-          title: { display: true, text: 'Throw volume (count)', color: '#475569' },
+          ticks: { color: axisColor, precision: 0, maxTicksLimit: 6 },
+          title: { display: true, text: 'Throws', color: axisColor },
         },
-        x: { grid: { display: false }, ticks: { color: '#475569' } },
+        x: { grid: { display: false }, ticks: { color: axisColor, maxRotation: 0 } },
       },
       plugins: {
-        legend: { display: false },
-        tooltip: {
-          backgroundColor: 'rgba(15,23,42,0.92)',
-          borderColor: 'rgba(0,0,0,0.08)',
-          borderWidth: 1,
+        legend: {
+          position: 'bottom',
+          labels: { color: axisColor, usePointStyle: true, padding: 14 },
         },
+        tooltip: { backgroundColor: theme.getPropertyValue('--bg').trim() },
       },
     },
   });
+}
+
+function formatChartPeriod(label) {
+  if (state.group === 'month') {
+    return formatSessionDate(`${label}-01`, { month: 'short', year: '2-digit' });
+  }
+  const [year, week] = label.split('-W').map(Number);
+  const monday = new Date(Date.UTC(year, 0, 4));
+  const daysFromMonday = (monday.getUTCDay() + 6) % 7;
+  monday.setUTCDate(4 - daysFromMonday + (week - 1) * 7);
+  return formatSessionDate(monday.toISOString(), { month: 'short', day: 'numeric' });
 }
 
 function renderSummaryTable() {
@@ -1367,22 +1525,14 @@ function renderSummaryTable() {
     state.summaryTab === 'all'
       ? state.summary.summary?.rollupRows
       : state.summary.summary?.rows;
-  const heroAlerts = document.getElementById('heroAlerts');
   const riskTile = document.getElementById('riskAlertCount');
-  const riskCount = rows && rows.length ? rows.filter((row) => row.risk).length : 0;
-  if (heroAlerts) {
-    heroAlerts.textContent = riskCount;
-  }
   if (riskTile) {
-    riskTile.textContent = riskCount;
+    const flaggedDates = Object.values(state.summary.summary?.highRiskDates ?? {});
+    riskTile.textContent = flaggedDates.reduce((count, dates) => count + dates.length, 0);
   }
-  if (!table) {
-    updateLoadRiskBanner();
-    return;
-  }
+  if (!table) return;
   if (!rows || rows.length === 0) {
-    table.innerHTML = `<tr><td colspan="12">No sessions logged yet.</td></tr>`;
-    updateLoadRiskBanner();
+    table.innerHTML = '<tr><td colspan="12">No sessions logged yet.</td></tr>';
     return;
   }
   const formatter = (value, suffix = '') => {
@@ -1410,7 +1560,6 @@ function renderSummaryTable() {
       `;
     })
     .join('');
-  updateLoadRiskBanner();
 }
 
 function renderPersonalBests(targetId = 'pbList') {
@@ -1421,10 +1570,6 @@ function renderPersonalBests(targetId = 'pbList') {
   const entries = state.summary.summary?.personalBests || [];
   if (entries.length === 0) {
     list.innerHTML = '<li class="intel-card">No PBs logged yet.</li>';
-    const summary = document.getElementById('intelPbSummary');
-    if (summary) {
-      summary.textContent = 'Log sessions to start tracking PBs.';
-    }
     return;
   }
   list.innerHTML = entries
@@ -1432,19 +1577,13 @@ function renderPersonalBests(targetId = 'pbList') {
       (entry) => `
         <li class="intel-card">
           <div class="intel-primary">${formatNumber(entry.best)} m</div>
-          <div class="intel-meta">${entry.athlete} · ${entry.event}</div>
-          <small>${entry.date}</small>
+          <div class="intel-meta">${escapeHtml(entry.athlete)} · ${escapeHtml(entry.event)}</div>
+          <small>${escapeHtml(entry.date)}</small>
         </li>
       `
     )
     .join('');
-  const summary = document.getElementById('intelPbSummary');
-  if (summary) {
-    const headline = entries[0];
-    summary.textContent = `Tracking ${entries.length} PB groups; latest: ${headline.athlete} (${headline.event}) at ${formatNumber(
-      headline.best
-    )} m.`;
-  }
+
 }
 
 function renderRiskList(targetId = 'riskList') {
@@ -1455,29 +1594,25 @@ function renderRiskList(targetId = 'riskList') {
   const entries = state.summary.summary?.highRiskDates || {};
   const items = Object.entries(entries);
   if (items.length === 0) {
-    list.innerHTML = '<li class="intel-card">All clear — keep building momentum.</li>';
-    const summary = document.getElementById('intelRiskSummary');
-    if (summary) {
-      summary.textContent = 'No high-risk windows flagged.';
-    }
+    const message = state.summary.summary?.totals?.sessions
+      ? 'No high workload flags in the saved sessions.'
+      : 'No sessions logged yet.';
+    list.innerHTML = `<li class="intel-card">${message}</li>`;
     return;
   }
   list.innerHTML = items
     .map(([key, dates]) => {
       const [athlete, event] = key.split('|');
-      const chips = dates.map((date) => `<span class="intel-chip">${date}</span>`).join('');
+      const chips = dates.map((date) => `<span class="intel-chip">${escapeHtml(date)}</span>`).join('');
       return `
         <li class="intel-card">
-          <div class="intel-meta">${athlete} · ${event}</div>
+          <div class="intel-meta">${escapeHtml(athlete)} · ${escapeHtml(event)}</div>
           <div class="intel-chips">${chips}</div>
         </li>
       `;
     })
     .join('');
-  const summary = document.getElementById('intelRiskSummary');
-  if (summary) {
-    summary.textContent = `${items.length} athlete/event group${items.length === 1 ? '' : 's'} require attention.`;
-  }
+
 }
 
 function populateTimelineFilter() {
@@ -1503,7 +1638,8 @@ function populateLoggedAthleteSelects() {
   const names = Array.from(new Set([...sessionNames, ...profileNames])).sort((a, b) => a.localeCompare(b));
   const options = ['<option value="">Select athlete</option>'];
   names.forEach((name) => {
-    options.push(`<option value="${name}">${name}</option>`);
+    const escapedName = escapeHtml(name);
+    options.push(`<option value="${escapedName}">${escapedName}</option>`);
   });
   options.push('<option value="__custom">Add new athlete…</option>');
   document.querySelectorAll('[data-logged-athlete-select]').forEach((select) => {
@@ -1520,20 +1656,23 @@ function populateLoggedAthleteSelects() {
 
 function populateTeamFields() {
   const optionsByName = {
-    default: ['<option value="all">All teams</option>', '<option value="">Unassigned</option>'],
+    default: ['<option value="all">All teams</option>'],
     session: ['<option value="Unassigned">Unassigned</option>'],
     teamId: ['<option value="">Unassigned</option>'],
   };
   state.teams.forEach((team) => {
-    optionsByName.default.push(`<option value="${team.name}">${team.name}</option>`);
-    optionsByName.session.push(`<option value="${team.name}">${team.name}</option>`);
-    optionsByName.teamId.push(`<option value="${team.id}">${team.name}</option>`);
+    const name = escapeHtml(team.name);
+    optionsByName.default.push(`<option value="${name}">${name}</option>`);
+    if (team.name !== 'Unassigned') {
+      optionsByName.session.push(`<option value="${name}">${name}</option>`);
+    }
+    optionsByName.teamId.push(`<option value="${team.id}">${name}</option>`);
   });
 
   document.querySelectorAll('[data-team-select]').forEach((select) => {
     const current = select.value;
     let opts = optionsByName.default;
-    if (select.name === 'team') {
+    if (select.name === 'team' && select.dataset.teamSelect !== 'optional') {
       opts = optionsByName.session;
     } else if (select.name === 'team_id') {
       opts = optionsByName.teamId;
@@ -1585,7 +1724,7 @@ function renderTimeline(targetId = 'sessionTimeline', limit = 12) {
           <div class="timeline-left">
             <p class="timeline-label">Best</p>
             <h3>${formatNumber(session.best)} m</h3>
-            <p class="muted">${session.event || 'event'} · ${session.athlete || 'unknown'}</p>
+            <p class="muted">${session.event || 'event'} · ${escapeHtml(session.athlete || 'unknown')}</p>
             <small class="muted">${session.date}</small>
             <div class="tag-list">${tags}</div>
           </div>
@@ -1646,7 +1785,7 @@ function renderSessionsTable() {
       return `
         <tr>
           <td data-label="Date">${session.date}</td>
-          <td data-label="Athlete">${session.athlete || '—'}</td>
+          <td data-label="Athlete">${escapeHtml(session.athlete || '—')}</td>
           <td data-label="Team">${session.team || 'Unassigned'}</td>
           <td data-label="Event">${session.event || '—'}</td>
           <td data-label="Best">${formatNumber(session.best)} m</td>
@@ -1661,7 +1800,8 @@ function renderSessionsTable() {
     });
   if (!rows.length) {
     const span = deletable ? 11 : 10;
-    table.innerHTML = `<tr><td colspan="${span}">No sessions match your search.</td></tr>`;
+    const message = state.sessions.length ? 'No sessions match these filters.' : 'No sessions logged yet.';
+    table.innerHTML = `<tr><td colspan="${span}">${message}</td></tr>`;
   } else {
     table.innerHTML = rows.join('');
   }
@@ -1743,10 +1883,6 @@ function applyLastSelections() {
       eventField.value = lastEvent;
     }
   }
-  const rpeField = document.querySelector('#sessionForm input[name="rpe"]');
-  if (rpeField && !rpeField.value) {
-    rpeField.value = '7';
-  }
 }
 
 function updateSessionsEmptyState(hasSessionsThisWeek) {
@@ -1766,24 +1902,15 @@ function applySessionTemplate(template) {
   const technique = document.querySelector('input[name="technique"]');
   const presets = {
     tech: {
-      rpe: '5',
-      duration: '45',
       tags: 'technique, drills',
-      notes: 'Technical focus: positions, rhythm, light intensity.',
       technique: 'Technical session',
     },
     heavy: {
-      rpe: '8',
-      duration: '75',
       tags: 'strength, heavy throws',
-      notes: 'Heavy implements, lower volume. Track readiness.',
       technique: 'Heavy throws',
     },
     comp: {
-      rpe: '9',
-      duration: '90',
       tags: 'competition, meet',
-      notes: 'Meet day. Capture conditions and best marks.',
       technique: 'Competition',
     },
   };
@@ -1797,10 +1924,7 @@ function applySessionTemplate(template) {
   }
   const preset = presets[template];
   if (!preset) return;
-  rpe && (rpe.value = preset.rpe);
-  duration && (duration.value = preset.duration);
   tags && (tags.value = preset.tags);
-  notes && (notes.value = preset.notes);
   technique && (technique.value = preset.technique);
   if (best && !best.value) {
     best.focus();
@@ -1849,55 +1973,35 @@ function duplicateLastSession() {
   showToast('Duplicated last session—review and save.');
 }
 
-function updateHeroHighlights() {
-  const athletes = new Set(state.sessions.map((session) => (session.athlete || '').trim()).filter(Boolean));
-  const heroAthletes = document.getElementById('heroAthletes');
-  if (heroAthletes) {
-    heroAthletes.textContent = athletes.size || '--';
-  }
-}
-
-function renderTrainingIntel() {
-  const intelList = document.getElementById('trainingIntelList');
-  const readinessBoard = document.getElementById('readinessBoard');
-  if (!state.summary || (!intelList && !readinessBoard)) {
+function renderDashboardRecentSessions() {
+  const target = document.getElementById('dashboardRecentSessions');
+  if (!target) return;
+  const recent = state.sessions
+    .filter((session) => state.teamFilter === 'all' ||
+      (session.team || 'Unassigned').toLowerCase() === state.teamFilter.toLowerCase())
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
+    .slice(0, 5);
+  if (!recent.length) {
+    target.innerHTML = '<li class="muted">No sessions in this view.</li>';
     return;
   }
-  if (intelList) {
-    const pbGroups = state.summary.summary?.rows?.filter((row) => row.marker && row.marker.includes('PB')) || [];
-    if (!pbGroups.length) {
-      intelList.innerHTML = '<li>Log a few more sessions to surface PB contenders.</li>';
-    } else {
-      intelList.innerHTML = pbGroups
-        .slice(0, 4)
-        .map((row) => `<li><strong>${row.athlete}</strong> · ${row.event} — chasing PB in ${row.label}</li>`)
-        .join('');
-    }
-  }
-  renderRiskList('trainingRiskList');
-  if (readinessBoard) {
-    const totals = state.summary.summary?.totals;
-    if (!totals || !totals.sessions) {
-      readinessBoard.textContent = 'Need at least one session to compute readiness.';
-    } else {
-      const avgLoad = totals.load / totals.sessions;
-      const avgRpe = totals.averageRpe != null ? formatNumber(totals.averageRpe, 1) : '—';
-      const pb = state.summary.personalBest;
-      const latestRow =
-        state.summary.summary?.rows && state.summary.summary.rows.length
-          ? state.summary.summary.rows[state.summary.summary.rows.length - 1]
-          : null;
-      const acwr = latestRow ? formatNumber(latestRow.acwrRolling) : '—';
-      const monotony = latestRow ? formatNumber(latestRow.monotony, 2) : '—';
-      const strain = latestRow ? formatNumber(latestRow.strain, 0) : '—';
-      readinessBoard.innerHTML = `
-        <p><strong>${formatNumber(totals.load, 1)} AU</strong> total load this window</p>
-        <p><strong>${formatNumber(avgLoad, 1)} AU</strong> average load / session · <strong>Avg RPE ${avgRpe}</strong></p>
-        <p>ACWR ${acwr} · Monotony ${monotony} · Strain ${strain}</p>
-        <p>${pb ? `Latest PB ${pb.date} at ${formatNumber(pb.best)} m.` : 'No PB logged in this window yet.'}</p>
-      `;
-    }
-  }
+  target.innerHTML = recent.map((session) => {
+    const name = session.athlete || 'Athlete';
+    const initials = name.trim().split(/\s+/).map((word) => word[0]).slice(0, 2).join('').toUpperCase();
+    const event = session.event || 'Throw';
+    const mark = session.best == null ? '—' : `${formatNumber(session.best)} m`;
+    return `
+      <li>
+        <a class="recent-session" href="/sessions/${encodeURIComponent(session.id)}">
+          <span class="recent-session__avatar" aria-hidden="true">${escapeHtml(initials)}</span>
+          <span class="recent-session__description">
+            <span class="recent-session__name">${escapeHtml(name)}</span>
+            <span class="recent-session__meta">${escapeHtml(event)} · ${escapeHtml(formatSessionDate(session.date))}</span>
+          </span>
+          <strong class="recent-session__mark">${mark}</strong>
+        </a>
+      </li>`;
+  }).join('');
 }
 
 function renderTrainingTimeline() {
@@ -1931,7 +2035,7 @@ async function refreshCliSummary() {
   if (!block) {
     return;
   }
-  block.textContent = 'Loading CLI summary…';
+  block.textContent = 'Loading session totals…';
   try {
     const response = await fetch(`/api/summary/table?group=${state.group}`);
     const data = await response.json();
@@ -1974,14 +2078,14 @@ function validateSessionForm(form, payload) {
   if (!payload.event) {
     errors.push({ field: 'event', message: 'Event is required.' });
   }
+  if (!payload.best && !payload.throws?.trim()) {
+    errors.push({ field: 'best', message: 'Enter a best distance or list your throws.' });
+  }
   if (payload.rpe) {
     const rpeValue = Number(payload.rpe);
     if (Number.isNaN(rpeValue) || rpeValue < 1 || rpeValue > 10) {
       errors.push({ field: 'rpe', message: 'Enter an RPE between 1 and 10.' });
     }
-  }
-  if (!payload.rpe) {
-    errors.push({ field: 'rpe', message: 'RPE helps calculate load.' });
   }
   errors.forEach((error) => showFieldError(form, error.field, error.message));
   if (errors.length) {
@@ -2008,12 +2112,27 @@ function clearFieldErrors(form) {
   form.querySelectorAll('.input-error').forEach((el) => el.classList.remove('input-error'));
 }
 
-function toggleChartPlaceholder(show) {
+function toggleChartPlaceholder(show, message) {
   const placeholder = document.getElementById('chartPlaceholder');
   if (!placeholder) {
     return;
   }
   placeholder.classList.toggle('visible', Boolean(show));
+  if (message) placeholder.textContent = message;
+  const canvas = document.getElementById('performanceChart');
+  if (canvas) canvas.hidden = Boolean(show);
+}
+
+function formatSessionDate(value, options = { month: 'short', day: 'numeric', year: 'numeric' }) {
+  const date = new Date(value);
+  if (!value || Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleDateString(undefined, { ...options, timeZone: 'UTC' });
+}
+
+function escapeHtml(value) {
+  const node = document.createElement('span');
+  node.textContent = String(value);
+  return node.innerHTML.replaceAll('"', '&quot;');
 }
 
 function formatNumber(value, digits = 2) {
@@ -2035,7 +2154,7 @@ function populateStrengthFilter() {
   const athletes = Array.from(new Set(state.strengthLogs.map((log) => log.athlete).filter(Boolean)));
   const options = ['all', ...athletes];
   filter.innerHTML = options
-    .map((name) => `<option value="${name}">${name === 'all' ? 'All' : name}</option>`)
+    .map((name) => `<option value="${escapeHtml(name)}">${name === 'all' ? 'All' : escapeHtml(name)}</option>`)
     .join('');
   if (!options.includes(state.strengthFilter)) {
     state.strengthFilter = 'all';
@@ -2069,7 +2188,7 @@ function renderStrengthLogs() {
       return `
         <tr>
           <td data-label="Date">${date}</td>
-          <td data-label="Athlete">${log.athlete || '—'}</td>
+          <td data-label="Athlete">${escapeHtml(log.athlete || '—')}</td>
           <td data-label="Lift">${log.exercise || '—'}</td>
           <td data-label="Sets × reps">${volume}</td>
           <td data-label="Load">${formatNumber(log.load_kg, 1)} kg</td>
@@ -2081,49 +2200,22 @@ function renderStrengthLogs() {
   table.innerHTML = rows.join('');
 }
 
-function renderReadinessSummary() {
+function renderSessionAverages() {
   const block = document.getElementById('intelReadiness');
   if (!block) {
     return;
   }
-  if (!state.summary) {
-    block.textContent = 'Need more data to gauge readiness.';
+  const totals = state.summary?.summary?.totals;
+  if (!totals?.sessions) {
+    block.textContent = 'No sessions logged yet.';
     return;
   }
-  const totals = state.summary.summary?.totals;
-  if (!totals || !totals.sessions) {
-    block.textContent = 'Not enough data to estimate readiness. Log 3 sessions this week.';
-    return;
-  }
-  const avgLoad = totals.sessions ? totals.load / totals.sessions : 0;
-  const avgRpe = totals.averageRpe != null ? formatNumber(totals.averageRpe, 1) : '—';
-  const pb = state.summary.personalBest;
+  const avgLoad = totals.load / totals.sessions;
+  const avgRpe = totals.averageRpe;
   block.innerHTML = `
     <p><strong>${formatNumber(avgLoad, 1)} AU</strong> average session load</p>
-    <p><strong>${avgRpe}</strong> average RPE across the window</p>
-    <p>${pb ? `Latest PB ${pb.date} at ${formatNumber(pb.best)} m.` : 'No PB logged in this window yet.'}</p>
+    <p>${avgRpe == null ? 'No RPE recorded.' : `<strong>${formatNumber(avgRpe, 1)}</strong> average RPE`}</p>
   `;
-}
-
-function updateLoadRiskBanner() {
-  const loadEl = document.getElementById('bannerLoadValue');
-  const riskEl = document.getElementById('bannerRiskLevel');
-  if (!loadEl && !riskEl) {
-    return;
-  }
-  const heroLoad = document.getElementById('heroLoad') || document.getElementById('statLoad');
-  const heroAlerts = document.getElementById('heroAlerts') || document.getElementById('riskAlertCount');
-  const loadText = heroLoad ? heroLoad.textContent || '--' : '--';
-  const riskCount = heroAlerts ? Number(heroAlerts.textContent || 0) : 0;
-  let riskLevel = 'Low';
-  if (riskCount > 3) riskLevel = 'High';
-  else if (riskCount > 0) riskLevel = 'Medium';
-  if (loadEl) {
-    loadEl.textContent = loadText;
-  }
-  if (riskEl) {
-    riskEl.textContent = Number.isNaN(riskCount) ? riskLevel : `${riskLevel} (${riskCount})`;
-  }
 }
 
 async function deleteSession(sessionId) {
@@ -2213,15 +2305,13 @@ function logPlanRow(index) {
   }
   const weightField = row.querySelector('input[name="weight_kg"]');
   const repsField = row.querySelector('input[name="reps"]');
-  const weight = weightField ? weightField.value : '';
-  const reps = repsField ? repsField.value : '';
+  if (!weightField?.reportValidity() || !repsField?.reportValidity()) return;
   const item = state.plan[idx];
   const fd = new FormData();
   fd.set('athlete', athlete);
   fd.set('exercise', item.name || '');
-  fd.set('weight_kg', weight || (item.target_weight_kg != null ? item.target_weight_kg : ''));
-  fd.set('reps', reps || item.reps || item.target_reps || '');
-  fd.set('auto_create', '1');
+  fd.set('weight_kg', weightField.value);
+  fd.set('reps', repsField.value);
   submitLift(fd, { statusId: 'weightRoomLiftStatus' });
 }
 
@@ -2334,15 +2424,15 @@ function renderDailyPlanLogPanel() {
     panel.textContent = 'Generate a plan to unlock quick logging.';
     return;
   }
-  const lifts = state.plan.filter(
-    (item) => item.is_strength || item.target_weight_kg != null || item.name
-  );
+  const lifts = state.plan
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.is_strength);
   if (!lifts.length) {
     panel.textContent = 'No strength exercises found in today’s plan.';
     return;
   }
   const rows = lifts
-    .map((item, index) => {
+    .map(({ item, index }) => {
       const targetWeight = item.target_weight_kg != null ? formatNumber(item.target_weight_kg, 1) : '';
       const targetReps = item.reps || item.target_reps || '';
       const metaParts = [];
@@ -2362,13 +2452,13 @@ function renderDailyPlanLogPanel() {
           <div class="plan-log-inputs">
             <label>
               <span>kg</span>
-              <input type="number" step="0.5" name="weight_kg" value="${targetWeight || ''}" />
+              <input type="number" step="any" min="0" name="weight_kg" required />
             </label>
             <label>
               <span>reps</span>
-              <input type="number" name="reps" value="${targetReps || ''}" />
+              <input type="number" min="1" name="reps" required />
             </label>
-            <button type="button" class="table-action" data-plan-log="${index}">Log</button>
+            <button type="button" class="table-action" data-plan-log="${index}">Log completed set</button>
           </div>
         </li>
       `;
@@ -2441,16 +2531,16 @@ async function requestWeeklyReport(formData) {
     if (!response.ok) {
       throw new Error(data.error || 'Unable to generate report.');
     }
-    const files = data.files || [];
-    const message = files.length ? `Saved ${files.length} PDF(s): ${files.join(', ')}` : data.message;
+    const downloads = data.downloads || [];
+    const message = `Generated ${downloads.length} PDF report${downloads.length === 1 ? '' : 's'}.`;
     if (status) {
       status.textContent = message || 'Report generated.';
     }
     state.lastReport = {
-      message: message || 'Report generated.',
       athlete: payload.athlete || 'All athletes',
       weekEnding: payload.week_ending || '',
       timestamp: new Date().toISOString(),
+      downloads,
     };
     updateLastReportCard();
     showToast(message || 'Report generated.');
@@ -2493,16 +2583,9 @@ function getUpcomingSunday(date = new Date()) {
 function updateLastReportCard() {
   const cardRecipient = document.getElementById('reportRecipient');
   const cardTime = document.getElementById('reportTimestamp');
+  const downloads = document.getElementById('reportDownloads');
   if (!cardRecipient && !cardTime) return;
-  if (!state.lastReport) {
-    if (cardRecipient) {
-      cardRecipient.textContent = 'No reports yet.';
-    }
-    if (cardTime) {
-      cardTime.textContent = '';
-    }
-    return;
-  }
+  if (!state.lastReport) return;
   if (cardRecipient) {
     cardRecipient.textContent = `${state.lastReport.athlete} · Week ending ${state.lastReport.weekEnding || '—'}`;
   }
@@ -2510,98 +2593,19 @@ function updateLastReportCard() {
     const time = new Date(state.lastReport.timestamp || new Date());
     cardTime.textContent = `Generated ${time.toLocaleString()}`;
   }
+  if (downloads) {
+    downloads.replaceChildren(...state.lastReport.downloads.map(({ name, url }) => {
+      const item = document.createElement('li');
+      const link = document.createElement('a');
+      link.href = url;
+      link.textContent = `Download ${name}`;
+      item.append(link);
+      return item;
+    }));
+  }
 }
 
-function handleReportAction(type) {
-  if (!state.lastReport) {
-    showToast('Generate a report first.');
-    return;
-  }
-  const action = type === 'email' ? 'Emailing' : 'Downloading';
-  showToast(`${action} latest report: ${state.lastReport.message || ''}`);
-}
 
-function initOnboardingTour() {
-  const startPanel = document.getElementById('startHerePanel');
-  if (!startPanel || localStorage.getItem('coachTourDone') === '1') {
-    return;
-  }
-  const steps = [
-    {
-      title: 'Navigate your control center',
-      body: 'Use the sidebar to jump between Dashboard, Sessions, Analytics, and Reports.',
-      selector: '.sidebar__nav',
-    },
-    {
-      title: 'Log a session',
-      body: 'Head to Sessions to capture best throws, RPE, tags, and notes each day.',
-      selector: '#sessionForm',
-    },
-    {
-      title: 'See load & export reports',
-      body: 'Check Analytics for load/readiness and generate weekly PDFs from Reports.',
-      selector: '#load-readiness',
-    },
-  ].filter(Boolean);
-  if (!steps.length) return;
-
-  const overlay = document.createElement('div');
-  overlay.className = 'onboarding-overlay';
-  overlay.innerHTML = `
-    <div class="onboarding-card">
-      <h4></h4>
-      <p class="muted"></p>
-      <div class="onboarding-actions">
-        <button class="btn btn-ghost" data-tour-skip>Skip</button>
-        <button class="btn btn-primary" data-tour-next>Next</button>
-      </div>
-    </div>
-  `;
-  document.body.appendChild(overlay);
-  const title = overlay.querySelector('h4');
-  const body = overlay.querySelector('p');
-  const nextBtn = overlay.querySelector('[data-tour-next]');
-  const skipBtn = overlay.querySelector('[data-tour-skip]');
-  let index = 0;
-
-  function endTour() {
-    overlay.remove();
-    localStorage.setItem('coachTourDone', '1');
-  }
-
-  function renderStep() {
-    const step = steps[index];
-    if (!step) {
-      endTour();
-      return;
-    }
-    overlay.classList.add('active');
-    title.textContent = step.title;
-    body.textContent = step.body;
-    nextBtn.textContent = index === steps.length - 1 ? 'Finish' : 'Next';
-    const target = step.selector ? document.querySelector(step.selector) : null;
-    if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  }
-
-  nextBtn?.addEventListener('click', () => {
-    index += 1;
-    if (index >= steps.length) {
-      endTour();
-    } else {
-      renderStep();
-    }
-  });
-
-  skipBtn?.addEventListener('click', () => endTour());
-  overlay.addEventListener('click', (event) => {
-    if (event.target === overlay) {
-      endTour();
-    }
-  });
-  renderStep();
-}
 
 async function importCsv(form, endpoint, statusId) {
   const status = document.getElementById(statusId);
@@ -2641,7 +2645,7 @@ function renderForecast(resultSet, profile) {
   const profileBlock = profile
     ? `
       <div class="forecast-profile">
-        <h4>${profile.name}</h4>
+        <h4>${escapeHtml(profile.name)}</h4>
         <p class="muted small">Height: ${profile.height_cm ?? '—'} cm · Weight: ${profile.weight_kg ?? '—'} kg · BMI: ${
         profile.bmi != null ? formatNumber(profile.bmi, 1) : '—'
       }</p>
@@ -2654,27 +2658,37 @@ function renderForecast(resultSet, profile) {
 
   const sections = resultSet
     .map(({ metric, forecast }) => {
-      const { model, trend, confidence, forecasts } = forecast || {};
+      const { model, trend, confidence, forecasts, blocked, eligible, reason, n_observations, min_observations } =
+        forecast || {};
       const title = metric.replace('_', ' ').toUpperCase();
-      const insight = describeForecast(metric, forecast);
+      const isBlocked = Boolean(blocked) || eligible === false || model === 'insufficient' || !(forecasts || []).length;
+      if (isBlocked) {
+        const have = Number.isFinite(Number(n_observations)) ? n_observations : 0;
+        const need = Number.isFinite(Number(min_observations)) ? min_observations : 5;
+        return `
+          <div class="forecast-section is-blocked">
+            <h5>${title}</h5>
+            <p class="muted small">${escapeHtml(reason || 'More logged training days are needed for this metric.')}</p>
+            <p class="muted small">Baseline: ${have} / ${need} unique training days for this athlete.</p>
+          </div>
+        `;
+      }
       const summary = `
         <div class="forecast-summary">
           <span><strong>Model:</strong> ${model || 'n/a'}</span>
           <span><strong>Trend:</strong> ${trend || 'n/a'}</span>
           <span><strong>RMSE:</strong> ${confidence ?? 'n/a'}</span>
         </div>
-        <p class="muted small">${insight}</p>
       `;
-      const rows =
-        (forecasts || [])
-          .map(([date, value]) => `<tr><td>${date}</td><td>${formatNumber(value)}</td></tr>`)
-          .join('') || '<tr><td colspan="2">Insufficient data.</td></tr>';
+      const rows = (forecasts || [])
+        .map(([date, value]) => `<tr><td>${date}</td><td>${formatNumber(value)}</td></tr>`)
+        .join('');
       return `
         <div class="forecast-section">
           <h5>${title}</h5>
           ${summary}
           <table class="forecast-table">
-            <thead><tr><th>Day</th><th>Forecast</th></tr></thead>
+            <thead><tr><th>Day</th><th>Projected value</th></tr></thead>
             <tbody>${rows}</tbody>
           </table>
         </div>
@@ -2683,43 +2697,3 @@ function renderForecast(resultSet, profile) {
     .join('');
   output.innerHTML = profileBlock + sections;
 }
-
-function describeForecast(metric, forecast) {
-  const points = (forecast?.forecasts || []).map(([, value]) => Number(value)).filter((v) => !Number.isNaN(v));
-  if (!points.length) {
-    return 'Not enough data to explain this forecast yet.';
-  }
-  const start = points[0];
-  const end = points[points.length - 1];
-  const change = end - start;
-  const direction = change > 0 ? 'uptrend' : change < 0 ? 'downtrend' : 'flat trend';
-  const pct = start !== 0 ? (change / Math.abs(start)) * 100 : 0;
-  const magnitude =
-    Math.abs(pct) < 5
-      ? 'minor shift'
-      : Math.abs(pct) < 15
-      ? 'moderate change'
-      : 'notable change';
-  const metricLabel = metric.replace('_', ' ');
-  const model = forecast?.model || 'n/a';
-  const rmse = forecast?.confidence ?? 'n/a';
-  const trendWord = direction === 'flat trend' ? 'stable pattern' : direction;
-  const rationale = [
-    `The model (${model}) projects a ${trendWord} for ${metricLabel} with a ${magnitude} (${formatNumber(change, 1)} absolute, ${formatNumber(
-      pct,
-      1
-    )}% over the horizon).`,
-    'This trajectory reflects recent volume and RPE trends: higher recent load typically sustains or lifts performance, while load reductions or elevated RPE with lower output can lead to plateaus or drops.',
-    'We collapse multiple same-day logs and tame single outliers, so the slope reflects consistent behaviour rather than one-off spikes.',
-    'Tags and notes influence the slope: consistent “technical” or “light” sessions often create gentler trends, while heavy/competition tags can steepen short-term changes.',
-    `Model confidence (RMSE ${rmse}) indicates how tightly the forecast follows your history; lower RMSE means tighter fit, higher RMSE means greater uncertainty—use coaching judgment when adjusting plans.`,
-    'If you see a downward bend, consider easing acute load and prioritizing quality throws; if upward, verify readiness to sustain intensity without overreaching.'
-  ];
-  return rationale.join(' ');
-}
-  const selectField = document.getElementById('athleteSelect');
-  if (selectField) {
-    selectField.innerHTML = state.athletes
-      .map((athlete) => `<option value="${athlete.id}">${athlete.name}</option>`)
-      .join('');
-  }

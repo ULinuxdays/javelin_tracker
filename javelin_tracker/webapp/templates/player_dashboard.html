@@ -1,0 +1,104 @@
+{% extends "dashboard.html" %}
+{% from "_player_analysis.html" import analysis_cards %}
+
+{% block topbar_description %}
+<p>Track your throwing progress and review sessions recorded by your coach.</p>
+{% endblock %}
+
+{% block topbar_actions %}
+{% if profile %}
+<a class="btn btn-soft" href="{{ url_for('logs_page') }}">My training logs</a>
+<a class="btn btn-primary" href="{{ url_for('player_performance') }}">Performance analysis</a>
+{% else %}
+<a class="btn btn-primary" href="{{ url_for('coach_directory') }}">Find a coach</a>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<section class="panel coach-connection">
+  {% if profile %}
+  <header class="panel-header">
+    <div>
+      <h2>My coach</h2>
+      <p class="muted">{% if coach %}<a href="{{ url_for('view_coach_profile', coach_id=coach.coach_id) }}">{{ coach.display_name }}</a>{% else %}Connected coach{% endif %} · Roster profile {{ profile.name }}</p>
+    </div>
+    <span class="connection-status">Approved</span>
+  </header>
+  {% elif connection and connection.status == 'approved' %}
+  <header class="panel-header">
+    <div>
+      <h2>My coach</h2>
+      <p class="muted">Ask your coach to check your roster profile.</p>
+    </div>
+  </header>
+  {% elif connection and connection.status == 'pending' %}
+  <header class="panel-header">
+    <div>
+      <h2>Waiting for approval</h2>
+      <p class="muted">Your request to join {% if coach %}<a href="{{ url_for('view_coach_profile', coach_id=coach.coach_id) }}">{{ coach.display_name }}</a>{% else %}your coach{% endif %} is pending.</p>
+    </div>
+    <span class="connection-status connection-status--pending">Pending</span>
+  </header>
+  <form method="post" action="{{ url_for('cancel_coach_request', request_id=connection.id) }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <button class="btn btn-ghost" type="submit">Cancel request</button>
+  </form>
+  {% else %}
+  <header class="panel-header">
+    <div>
+      <h2>Connect with a coach</h2>
+      {% if connection and connection.status == 'declined' %}
+      <p class="muted">{{ coach.display_name if coach else 'Your coach' }} declined your last request. You can send another request.</p>
+      {% else %}
+      <p class="muted">Your training records will appear here after your coach approves your request.</p>
+      {% endif %}
+    </div>
+  </header>
+  <details class="coach-request-by-email">
+    <summary>Request by email</summary>
+    <form class="coach-request-form" method="post" action="{{ url_for('request_coach') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <label>
+        <span>Coach’s KinemathX email</span>
+        <input type="email" name="coach_email" maxlength="254" required />
+      </label>
+      <button class="btn btn-primary" type="submit">Send request</button>
+    </form>
+  </details>
+  {% endif %}
+</section>
+
+{% if profile %}
+<section class="panel">
+  <header class="panel-header">
+    <h2>Recent performance analyses</h2>
+    <a class="dashboard-link" href="{{ url_for('player_performance') }}">View all analyses</a>
+  </header>
+  {% if analyses %}
+  {{ analysis_cards(analyses) }}
+  {% else %}
+  <p class="muted">Your coach’s completed video analyses will appear here.</p>
+  {% endif %}
+</section>
+{{ super() }}
+{% set profile_metrics = [
+  ('Height', profile.height_cm, 'cm'),
+  ('Weight', profile.weight_kg, 'kg'),
+  ('Bench press 1RM', profile.bench_1rm_kg, 'kg'),
+  ('Squat 1RM', profile.squat_1rm_kg, 'kg')
+]|rejectattr('1', 'none')|list %}
+{% if profile_metrics %}
+<section class="panel">
+  <header class="panel-header"><h2>Athlete profile</h2></header>
+  <dl class="player-profile">
+    {% for label, value, unit in profile_metrics %}
+    <div>
+      <dt class="muted">{{ label }}</dt>
+      <dd>{{ '%g'|format(value) }} {{ unit }}</dd>
+    </div>
+    {% endfor %}
+  </dl>
+</section>
+{% endif %}
+{% endif %}
+{% endblock %}

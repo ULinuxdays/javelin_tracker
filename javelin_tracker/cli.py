@@ -12,6 +12,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from dotenv import load_dotenv
 import typer
 
 from . import biomechanics
@@ -46,13 +47,17 @@ from javelin_tracker.biomechanics.database.validation import (
 from .storage import (
     append_session,
     load_sessions,
+    append_sessions,
     save_sessions,
     get_daily_routine,
     print_workout_routine,
     predict_trends,
-    open_database,
+    lookup_id,
+    named_record,
     log_strength_workout,
 )
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
 
 app = typer.Typer(help="Capture, review, and visualise multi-event throwing sessions.")
 biomechanics_app = typer.Typer(help="Biomechanics utilities for pose/video workflows.")
@@ -410,10 +415,7 @@ def plot(
     if predict_metric:
         # Resolve athlete ID if possible
         name_for_lookup = athlete_scope or _default_athlete()
-        with open_database(readonly=True) as conn:
-            row = conn.execute("SELECT id FROM Athletes WHERE name = ? LIMIT 1", (name_for_lookup or "",)).fetchone()
-            if row:
-                athlete_id_for_forecast = int(row[0])
+        athlete_id_for_forecast = _lookup_athlete_id(name_for_lookup or "")
         if athlete_id_for_forecast:
             try:
                 fc = predict_trends(athlete_id_for_forecast, predict_metric, days_ahead=predict_days)
@@ -560,10 +562,7 @@ def export(
     if predict_metric:
         name_for_lookup = athlete_scope or _default_athlete()
         athlete_id_for_forecast: Optional[int] = None
-        with open_database(readonly=True) as conn:
-            row = conn.execute("SELECT id FROM Athletes WHERE name = ? LIMIT 1", (name_for_lookup or "",)).fetchone()
-            if row:
-                athlete_id_for_forecast = int(row[0])
+        athlete_id_for_forecast = _lookup_athlete_id(name_for_lookup or "")
         if athlete_id_for_forecast is not None:
             try:
                 fc = predict_trends(athlete_id_for_forecast, predict_metric, days_ahead=predict_days)
@@ -657,10 +656,8 @@ def import_sessions_cli(
         typer.echo(f"Validated {len(normalised)} sessions from {source_path} (dry-run).")
         raise typer.Exit(code=0)
 
-    existing = load_sessions()
-    existing.extend(normalised)
-    save_sessions(existing)
-    typer.echo(f"Imported {len(normalised)} sessions from {source_path} (total now {len(existing)}).")
+    append_sessions(normalised)
+    typer.echo(f"Imported {len(normalised)} sessions from {source_path} (total now {len(load_sessions())}).")
 
 
 @app.command("weekly-report")
@@ -801,10 +798,9 @@ def seed(
             code=3,
         )
 
-    destination = Path("data/sessions.json")
-    if destination.exists() and not force:
+    if not force and load_sessions():
         _fail(
-            f"{destination} already exists. Re-run with --force to overwrite.",
+            "The Firestore workspace already has sessions. Re-run with --force to overwrite.",
             code=2,
         )
 
@@ -813,7 +809,7 @@ def seed(
     except ValueError as exc:
         _fail(f"Could not seed sessions: {exc}")
 
-    typer.echo(f"Seeded {len(payload)} sessions to {destination}")
+    typer.echo(f"Seeded {len(payload)} sessions in Firestore")
     if verbose:
         dates = [session.get("date", "?") for session in payload]
         typer.echo(f" • Dates: {', '.join(dates)}")
@@ -919,7 +915,7 @@ def predict_metric(
 
     if output_format == "table":
         if not forecast.get("forecasts"):
-            typer.echo("No forecast available (insufficient data).")
+            typer.echo(forecast.get("reason") or "No forecast available (insufficient data).")
             raise typer.Exit(code=1)
         typer.echo(
             f"Metric: {metric} | Model: {forecast['model']} | Trend: {forecast.get('trend')} "
@@ -1010,27 +1006,13 @@ def _get_or_create_athlete(name: str) -> int:
     clean = (name or "").strip()
     if not clean:
         raise typer.BadParameter("Athlete name is required.")
-    with open_database() as conn:
-        row = conn.execute("SELECT id FROM Athletes WHERE name = ? LIMIT 1", (clean,)).fetchone()
-        if row:
-            return int(row[0])
-        conn.execute(
-            "INSERT INTO Athletes (name) VALUES (?)",
-            (clean,),
-        )
-        conn.commit()
-        new_id = conn.execute("SELECT id FROM Athletes WHERE name = ?", (clean,)).fetchone()[0]
-        return int(new_id)
+    return named_record("athletes", clean)
+
 
 def _lookup_athlete_id(name: str) -> Optional[int]:
     clean = (name or "").strip()
-    if not clean:
-        return None
-    with open_database(readonly=True) as conn:
-        row = conn.execute("SELECT id FROM Athletes WHERE name = ? LIMIT 1", (clean,)).fetchone()
-        if row:
-            return int(row[0])
-    return None
+    return lookup_id("athletes", clean) if clean else None
+
 
 def _validate_event_choice(value: str | None) -> str:
     candidate = (value or "").strip().lower()
@@ -1191,8 +1173,7 @@ def _build_export_metadata(
         "data_formats": ["csv", "parquet", "json"],
         "environment": {
             "python_version": platform.python_version(),
-            "throws_tracker_data_dir": get_env("DATA_DIR"),
-            "throws_tracker_sessions_file": get_env("SESSIONS_FILE"),
+            "throws_tracker_workspace_id": get_env("WORKSPACE_ID", "default"),
         },
     }
     if filters:

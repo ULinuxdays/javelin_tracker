@@ -24,7 +24,6 @@ def test_pose_landmarks_endpoint_returns_mapping(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
 
     app = _make_app_with_user("user1")
     rb.register_biomechanics_api(app)
@@ -46,13 +45,10 @@ def test_get_session_biomechanics_complete_returns_cached(monkeypatch, tmp_path)
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
 
     metrics_dir = tmp_path / "results" / session_id
     metrics_dir.mkdir(parents=True, exist_ok=True)
@@ -60,28 +56,23 @@ def test_get_session_biomechanics_complete_returns_cached(monkeypatch, tmp_path)
     (metrics_dir / "comparison_report.json").write_text(json.dumps({"overall_score": 80}), encoding="utf-8")
     (metrics_dir / "feedback.json").write_text(json.dumps([{"metric_name": "x", "feedback_text": "y"}]), encoding="utf-8")
 
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": "job1",
-                    "biomechanics_analysis_id": "job1",
-                    "biomechanics_status": "complete",
-                    "biomechanics_result_path": str(metrics_dir / "metrics.json"),
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": "job1",
+            "biomechanics_analysis_id": "job1",
+            "biomechanics_status": "complete",
+            "biomechanics_result_path": str(metrics_dir / "metrics.json"),
+        }
+    ], sessions_file=sessions_file)
 
     app = _make_app_with_user(user_id)
     rb.register_biomechanics_api(app)
@@ -102,35 +93,27 @@ def test_get_session_biomechanics_processing_returns_202(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     job_id = "job123"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": job_id,
-                    "biomechanics_analysis_id": job_id,
-                    "biomechanics_status": "pending",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": job_id,
+            "biomechanics_analysis_id": job_id,
+            "biomechanics_status": "pending",
+        }
+    ], sessions_file=sessions_file)
 
     rb._set_job(job_id, session_id, "processing", 50.0)
 
@@ -152,32 +135,24 @@ def test_get_session_biomechanics_not_analyzed_returns_404(monkeypatch, tmp_path
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "biomechanics_status": None,
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "biomechanics_status": None,
+        }
+    ], sessions_file=sessions_file)
 
     app = _make_app_with_user(user_id)
     rb.register_biomechanics_api(app)
@@ -193,35 +168,27 @@ def test_progress_endpoint_can_infer_job_id_from_session(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     job_id = "job123"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": job_id,
-                    "biomechanics_analysis_id": job_id,
-                    "biomechanics_status": "pending",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": job_id,
+            "biomechanics_analysis_id": job_id,
+            "biomechanics_status": "pending",
+        }
+    ], sessions_file=sessions_file)
 
     rb._set_job(job_id, session_id, "processing", 50.0)
 
@@ -237,7 +204,7 @@ def test_progress_endpoint_can_infer_job_id_from_session(monkeypatch, tmp_path):
     assert payload["percent_complete"] == 50.0
 
 
-def test_rerun_endpoint_deletes_cached_results_and_requeues(monkeypatch, tmp_path):
+def test_rerun_endpoint_clears_result_reference_and_requeues(monkeypatch, tmp_path):
     from javelin_tracker.webapp import routes_biomechanics as rb
 
     class DummyExecutor:
@@ -247,14 +214,11 @@ def test_rerun_endpoint_deletes_cached_results_and_requeues(monkeypatch, tmp_pat
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
     monkeypatch.setattr(rb, "EXECUTOR", DummyExecutor())
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
 
     metrics_path = rb.BIOMECH_DIR / "sessions" / session_id / "metrics.json"
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,28 +228,23 @@ def test_rerun_endpoint_deletes_cached_results_and_requeues(monkeypatch, tmp_pat
     raw_video.parent.mkdir(parents=True, exist_ok=True)
     raw_video.write_bytes(b"dummy")
 
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": "job1",
-                    "biomechanics_analysis_id": "job1",
-                    "biomechanics_status": "complete",
-                    "biomechanics_result_path": str(metrics_path),
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": "job1",
+            "biomechanics_analysis_id": "job1",
+            "biomechanics_status": "complete",
+            "biomechanics_result_path": str(metrics_path),
+        }
+    ], sessions_file=sessions_file)
 
     app = _make_app_with_user(user_id)
     rb.register_biomechanics_api(app)
@@ -296,9 +255,8 @@ def test_rerun_endpoint_deletes_cached_results_and_requeues(monkeypatch, tmp_pat
     payload = resp.get_json()
     assert payload["session_id"] == session_id
     assert payload["video_id"]
-    assert not metrics_path.parent.exists()
 
-    reloaded = json.loads(sessions_file.read_text(encoding="utf-8"))
+    reloaded = [storage.get_session_by_id("sess1", sessions_file=sessions_file)]
     assert reloaded[0]["biomechanics_status"] == "pending"
     assert reloaded[0]["video_id"] == payload["video_id"]
 
@@ -309,35 +267,27 @@ def test_pose_endpoint_sanitizes_invalid_landmarks(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     job_id = "job1"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": job_id,
-                    "biomechanics_analysis_id": job_id,
-                    "biomechanics_status": "complete",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": job_id,
+            "biomechanics_analysis_id": job_id,
+            "biomechanics_status": "complete",
+        }
+    ], sessions_file=sessions_file)
 
     pose_path = rb.VIDEO_DIR / job_id / "pose_data.json"
     pose_path.parent.mkdir(parents=True, exist_ok=True)
@@ -374,35 +324,27 @@ def test_confidence_report_endpoint_returns_payload(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     job_id = "job1"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": job_id,
-                    "biomechanics_analysis_id": job_id,
-                    "biomechanics_status": "complete",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": job_id,
+            "biomechanics_analysis_id": job_id,
+            "biomechanics_status": "complete",
+        }
+    ], sessions_file=sessions_file)
 
     report_path = rb.VIDEO_DIR / job_id / "confidence_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,35 +367,27 @@ def test_confidence_log_endpoint_404_when_missing(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     job_id = "job1"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": job_id,
-                    "biomechanics_analysis_id": job_id,
-                    "biomechanics_status": "complete",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": job_id,
+            "biomechanics_analysis_id": job_id,
+            "biomechanics_status": "complete",
+        }
+    ], sessions_file=sessions_file)
 
     app = _make_app_with_user(user_id)
     rb.register_biomechanics_api(app)
@@ -469,8 +403,6 @@ def test_elite_reference_endpoint_returns_reference(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     reference_path = rb.BASE_DIR / "data" / "biomechanics" / "elite_database" / "reference_profile_overall.json"
     reference_path.parent.mkdir(parents=True, exist_ok=True)
@@ -489,17 +421,12 @@ def test_elite_reference_endpoint_returns_reference(monkeypatch, tmp_path):
 def test_set_athlete_style_endpoint_updates_database(monkeypatch, tmp_path):
     from javelin_tracker.webapp import routes_biomechanics as rb
 
-    monkeypatch.setenv("THROWS_TRACKER_DB_FILE", str(tmp_path / "db.sqlite"))
 
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
-    with storage.open_database() as conn:
-        conn.execute("INSERT INTO Athletes (name) VALUES (?)", ("Alice Smith",))
-        conn.commit()
+    athlete_id = storage.named_record("athletes", "Alice Smith")
 
     app = _make_app_with_user("user1")
     rb.register_biomechanics_api(app)
@@ -511,10 +438,9 @@ def test_set_athlete_style_endpoint_updates_database(monkeypatch, tmp_path):
     assert payload["athlete"] == "Alice Smith"
     assert payload["throwing_style"] == "finnish"
 
-    with storage.open_database(readonly=True) as conn:
-        row = conn.execute("SELECT throwing_style FROM Athletes WHERE name = ?", ("Alice Smith",)).fetchone()
-        assert row is not None
-        assert row[0] == "finnish"
+    row = storage.record("athletes", athlete_id)
+    assert row is not None
+    assert row["throwing_style"] == "finnish"
 
 
 def test_frontend_viewer_jsx_is_served(monkeypatch, tmp_path):
@@ -523,8 +449,6 @@ def test_frontend_viewer_jsx_is_served(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     app = _make_app_with_user("user1")
     rb.register_biomechanics_api(app)
@@ -538,36 +462,18 @@ def test_frontend_viewer_jsx_is_served(monkeypatch, tmp_path):
 def test_manual_landmarks_endpoint_runs_metrics(monkeypatch, tmp_path):
     from javelin_tracker.webapp import routes_biomechanics as rb
 
+    received = {}
+
     class InlineExecutor:
         def submit(self, fn, *args, **kwargs):
             fn(*args, **kwargs)
-
-    class DummyPosePipeline:
-        def process_video(self, video_path, video_id=None, output_dir=None, progress_callback=None):
-            out_dir = (output_dir or tmp_path) / str(video_id or "job")
-            out_dir.mkdir(parents=True, exist_ok=True)
-            pose_path = out_dir / "pose_data.json"
-            pose_path.write_text(
-                json.dumps(
-                    {
-                        "video_id": video_id,
-                        "video_metadata": {"width": 100, "height": 100, "fps": 30},
-                        "frames": [
-                            {"frame_idx": 0, "timestamp_ms": 0.0, "landmarks": [[0.0, 0.0, 0.0, 0.5]]}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            if progress_callback:
-                progress_callback(1, 1)
-            return {"status": "success", "output_path": pose_path}
 
     class DummyMetricsPipeline:
         def __init__(self, log=None):
             self.log = log
 
         def compute_metrics(self, payload, output_dir, progress_callback=None):
+            received.update(payload)
             out_dir = output_dir / "sessions" / "sess1"
             out_dir.mkdir(parents=True, exist_ok=True)
             out_path = out_dir / "metrics.json"
@@ -577,34 +483,26 @@ def test_manual_landmarks_endpoint_runs_metrics(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
     monkeypatch.setattr(rb, "EXECUTOR", InlineExecutor())
-    monkeypatch.setattr(rb, "PosePipeline", DummyPosePipeline)
+    monkeypatch.setattr(storage, "DEFAULT_DATA_DIR", tmp_path / "data")
     monkeypatch.setattr(rb, "MetricsPipeline", DummyMetricsPipeline)
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+        }
+    ], sessions_file=sessions_file)
 
     app = _make_app_with_user(user_id)
     rb.register_biomechanics_api(app)
@@ -652,6 +550,15 @@ def test_manual_landmarks_endpoint_runs_metrics(monkeypatch, tmp_path):
     assert resp.status_code == 202
     payload = resp.get_json()
     assert payload["status"] == "processing"
+    assert received["frames"][0]["landmarks"][rb.JOINT_TO_LANDMARKS["right_ankle"][0]] == (0.3, 0.8, 0.0, 1.0)
+    progress = client.get(
+        f"/api/sessions/{session_id}/biomechanics/progress?job_id={payload['job_id']}"
+    ).get_json()
+    assert progress["status"] == "complete"
+    assert client.get(f"/api/sessions/{session_id}/biomechanics").get_json()["metrics"] == {"ok": True}
+    pose_frame = client.get(f"/api/sessions/{session_id}/biomechanics/pose").get_json()["frames"][0]
+    assert pose_frame["landmarks"][rb.JOINT_TO_LANDMARKS["right_ankle"][0]] == [0.3, 0.8, 0.0, 1.0]
+
 
 def test_biomechanics_video_endpoint_serves_raw_video(monkeypatch, tmp_path):
     from javelin_tracker.webapp import routes_biomechanics as rb
@@ -659,8 +566,6 @@ def test_biomechanics_video_endpoint_serves_raw_video(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     session_id = "sess1"
     raw_video = rb.VIDEO_DIR / session_id / "raw.mp4"
@@ -682,35 +587,27 @@ def test_biomechanics_pose_endpoint_returns_slim_payload(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "BASE_DIR", tmp_path)
     monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
     monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
-    monkeypatch.setattr(rb, "DB_PATH", rb.BIOMECH_DIR / "jobs.db")
-    rb._init_db()
 
     user_id = "user1"
     session_id = "sess1"
     job_id = "job123"
     sessions_file = rb.BASE_DIR / "data" / "webapp" / "userspace" / user_id / "sessions.json"
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": session_id,
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "video_id": job_id,
-                    "biomechanics_analysis_id": job_id,
-                    "biomechanics_status": "complete",
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": session_id,
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "video_id": job_id,
+            "biomechanics_analysis_id": job_id,
+            "biomechanics_status": "complete",
+        }
+    ], sessions_file=sessions_file)
 
     pose_path = rb.VIDEO_DIR / job_id / "pose_data.json"
     pose_path.parent.mkdir(parents=True, exist_ok=True)

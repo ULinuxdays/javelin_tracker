@@ -5,14 +5,17 @@ import json
 import math
 from collections import defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from hashlib import sha256
+from secrets import randbits
+from uuid import uuid4
 from typing import Any, Iterable, Iterator, List, Mapping, Tuple
-import sqlite3
 import numpy as np
 import logging
 
+from . import artifacts, firestore
 from .env import get_env
 from .models import (
     CURRENT_SCHEMA_VERSION,
@@ -20,12 +23,14 @@ from .models import (
     ValidationError,
     calculate_bmi,
     calculate_session_load,
+    exercise_matches_canonical,
+    lookup_benchmark_value,
+    normalize_exercise_name,
     parse_iso_date,
     validate_duration,
 )
 DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-DEFAULT_DB_FILENAME = "throws_tracker.db"
-_DB_INITIALISED_FOR: Path | None = None
+_WORKSPACE_DIR: ContextVar[Path | None] = ContextVar("workspace_dir", default=None)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -33,180 +38,120 @@ def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _data_dir() -> Path:
-    override = get_env("DATA_DIR")
-    base = Path(override).expanduser() if override else DEFAULT_DATA_DIR
-    base.mkdir(parents=True, exist_ok=True)
-    return base
-
-
-def _sessions_file() -> Path:
-    override = get_env("SESSIONS_FILE")
-    if override:
-        target = Path(override).expanduser()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        return target
-    return _data_dir() / "sessions.json"
-
-
-def _save_sessions_to_file(sessions_file: Path, sessions: Iterable[Any]) -> None:
-    sessions_file.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(list(sessions), indent=2, sort_keys=True) + "\n"
-
-    with NamedTemporaryFile("w", dir=sessions_file.parent, delete=False, encoding="utf-8") as tmp:
-        tmp.write(payload)
-        temp_path = Path(tmp.name)
-    temp_path.replace(sessions_file)
-
-
-def _load_sessions_from_file(sessions_file: Path) -> List[Any]:
-    if not sessions_file.exists():
-        sessions_file.parent.mkdir(parents=True, exist_ok=True)
-        sessions_file.write_text("[]\n", encoding="utf-8")
-        return []
-
-    raw = sessions_file.read_text(encoding="utf-8").strip() or "[]"
+@contextmanager
+def workspace(data_dir: Path) -> Iterator[None]:
+    """Use a workspace's data files for the current execution context."""
+    token = _WORKSPACE_DIR.set(data_dir)
     try:
-        sessions = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Could not parse {sessions_file}: {exc}") from exc
-
-    if not isinstance(sessions, list):
-        raise ValueError(f"{sessions_file} must contain a JSON list")
-
-    upgraded, changed = _migrate_sessions(sessions)
-    if changed:
-        _save_sessions_to_file(sessions_file, upgraded)
-    return upgraded
+        yield
+    finally:
+        _WORKSPACE_DIR.reset(token)
 
 
-def _database_file() -> Path:
-    override = get_env("DB_FILE")
-    if override:
-        path = Path(override).expanduser()
-    else:
-        path = _data_dir() / DEFAULT_DB_FILENAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
+
+def collection(name: str, workspace_id: str | None = None) -> str:
+    current = _WORKSPACE_DIR.get()
+    owner = workspace_id or (current.name if current is not None else get_env("WORKSPACE_ID", "default"))
+    if not owner or "/" in owner or owner in {".", ".."}:
+        raise ValueError("Invalid workspace ID.")
+    return f"workspaces/{owner}/{name}"
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, alter_sql: str) -> None:
-    try:
-        cols = conn.execute(f"PRAGMA table_info({table})").fetchall()
-        if any(col[1] == column for col in cols):
-            return
-        conn.execute(alter_sql)
-        conn.commit()
-    except Exception:
-        return
+def records(collection_name: str, **filters: Any) -> list[dict[str, Any]]:
+    return firestore.get_store().list(collection(collection_name), **filters)
+
+
+def record(name: str, key: str | int) -> dict[str, Any] | None:
+    return firestore.get_store().get(f"{collection(name)}/{key}")
+
+
+def update_record(name: str, key: str | int, patch: Mapping[str, Any]) -> dict[str, Any] | None:
+    path = f"{collection(name)}/{key}"
+
+    def apply(tx):
+        existing = tx.get(path)
+        if existing is None:
+            return None
+        updated = {**existing, **patch}
+        tx.set(path, updated)
+        return updated
+
+    return firestore.get_store().atomic(apply)
+
+
+def lookup_id(name: str, label: str) -> int | None:
+    matches = records(name, name=label)
+    return int(matches[0]["id"]) if matches else None
+
+
+def named_record(name: str, label: str, *, transaction=None, **defaults: Any) -> int:
+    path = collection(name)
+    index = f"{collection('names')}/{sha256(f'{name}:{label}'.encode()).hexdigest()}"
+
+    def create(tx):
+        existing = tx.get(index)
+        if existing is not None:
+            return int(existing["id"])
+        matches = tx.list(path, name=label)
+        key = int(matches[0]["id"]) if matches else randbits(52)
+        if not matches:
+            tx.set(f"{path}/{key}", {
+                **defaults, "id": key, "name": label, "created_at": _now_utc().isoformat(),
+            })
+        tx.set(index, {"id": key})
+        return key
+
+    if transaction is not None:
+        return create(transaction)
+    db = firestore.get_store()
+    existing = db.get(index)
+    return int(existing["id"]) if existing else db.atomic(create)
+
+
+def _session_collection(sessions_file: Path | str | None = None) -> str:
+    # Callers with an explicit legacy path identify a coach workspace by its directory name.
+    return collection("sessions", Path(sessions_file).parent.name if sessions_file is not None else None)
 
 
 def load_sessions() -> List[Any]:
-    return _load_sessions_from_file(_sessions_file())
+    result = firestore.get_store().list(_session_collection())
+    return [row for row, _ in (_migrate_record(item) for item in result)]
 
 
-def _ensure_database() -> None:
-    global _DB_INITIALISED_FOR
-    db_path = _database_file()
-    if _DB_INITIALISED_FOR is not None:
-        try:
-            if Path(_DB_INITIALISED_FOR).resolve() == db_path.resolve():
-                return
-        except Exception:
-            if Path(_DB_INITIALISED_FOR) == db_path:
-                return
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.executescript(
-            """
-            PRAGMA foreign_keys = ON;
-
-            CREATE TABLE IF NOT EXISTS Teams (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                program_name TEXT,
-                school_name TEXT,
-                color TEXT,
-                short_code TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS Athletes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL UNIQUE,
-                team_id INTEGER,
-                throwing_style TEXT,
-                height_cm REAL,
-                weight_kg REAL,
-                bmi REAL,
-                strength_benchmarks TEXT,
-                throw_distances TEXT,
-                notes TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (team_id) REFERENCES Teams(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS StrengthLogs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                athlete_id INTEGER NOT NULL,
-                team_id INTEGER,
-                logged_at TEXT NOT NULL,
-                exercise TEXT NOT NULL,
-                load_kg REAL,
-                reps INTEGER,
-                notes TEXT,
-                FOREIGN KEY (athlete_id) REFERENCES Athletes(id) ON DELETE CASCADE,
-                FOREIGN KEY (team_id) REFERENCES Teams(id) ON DELETE SET NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS ThrowLogs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                athlete_id INTEGER NOT NULL,
-                event TEXT NOT NULL,
-                logged_at TEXT NOT NULL,
-                distance REAL NOT NULL,
-                attempt INTEGER,
-                notes TEXT,
-                FOREIGN KEY (athlete_id) REFERENCES Athletes(id) ON DELETE CASCADE
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_strengthlogs_athlete_date
-                ON StrengthLogs (athlete_id, logged_at);
-
-            CREATE INDEX IF NOT EXISTS idx_throwlogs_athlete_date
-                ON ThrowLogs (athlete_id, logged_at);
-
-            CREATE TABLE IF NOT EXISTS AthleteTrends (
-                athlete_id INTEGER PRIMARY KEY,
-                snapshot TEXT NOT NULL,
-                updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (athlete_id) REFERENCES Athletes(id) ON DELETE CASCADE
-            );
-            """
-        )
-        _ensure_column(conn, "Athletes", "team_id", "ALTER TABLE Athletes ADD COLUMN team_id INTEGER")
-        _ensure_column(conn, "Athletes", "throwing_style", "ALTER TABLE Athletes ADD COLUMN throwing_style TEXT")
-        _ensure_column(conn, "StrengthLogs", "team_id", "ALTER TABLE StrengthLogs ADD COLUMN team_id INTEGER")
-    finally:
-        conn.close()
-    _DB_INITIALISED_FOR = db_path
+def save_sessions(sessions: Iterable[Any], *, sessions_file: Path | str | None = None) -> None:
+    updated = _session_documents(sessions, sessions_file=sessions_file)
+    db = firestore.get_store()
+    path = _session_collection(sessions_file)
+    removed = {f"{path}/{row['id']}": None for row in db.list(path) if f"{path}/{row['id']}" not in updated}
+    _commit_sessions({**updated, **removed})
 
 
-def save_sessions(sessions: Iterable[Any]) -> None:
-    _save_sessions_to_file(_sessions_file(), sessions)
+def append_sessions(sessions: Iterable[Any]) -> None:
+    _commit_sessions(_session_documents(sessions))
+
+
+def _session_documents(sessions: Iterable[Any], *, sessions_file=None) -> dict[str, dict[str, Any]]:
+    path = _session_collection(sessions_file)
+    records = {}
+    for session in sessions:
+        row, _ = _migrate_record(session)
+        row["id"] = str(row.get("id") or uuid4().hex[:16])
+        records[f"{path}/{row['id']}"] = row
+    return records
+
+
+def _commit_sessions(changes: dict[str, Any]) -> None:
+    db = firestore.get_store()
+    entries = list(changes.items())
+    for start in range(0, len(entries), 100):
+        db.commit(dict(entries[start:start + 100]))
 
 
 def get_session_by_id(session_id: str, *, sessions_file: Path | str | None = None) -> dict[str, Any] | None:
-    """Return a session record matching `id` or None when missing."""
     if not session_id:
         return None
-    path = Path(sessions_file).expanduser() if sessions_file is not None else _sessions_file()
-    sessions = _load_sessions_from_file(path) if sessions_file is not None else load_sessions()
-    for record in sessions:
-        if isinstance(record, dict) and str(record.get("id")) == str(session_id):
-            return dict(record)
-    return None
+    row = firestore.get_store().get(f"{_session_collection(sessions_file)}/{session_id}")
+    return _migrate_record(row)[0] if row else None
 
 
 def update_session_by_id(
@@ -214,29 +159,35 @@ def update_session_by_id(
     patch: Mapping[str, Any],
     *,
     sessions_file: Path | str | None = None,
+    expected_job_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Update a session record in place and persist changes."""
     if not session_id:
         return None
-    path = Path(sessions_file).expanduser() if sessions_file is not None else _sessions_file()
-    sessions = _load_sessions_from_file(path) if sessions_file is not None else load_sessions()
+    path = f"{_session_collection(sessions_file)}/{session_id}"
 
-    updated: dict[str, Any] | None = None
-    for record in sessions:
-        if not isinstance(record, dict) or str(record.get("id")) != str(session_id):
-            continue
-        record.update(dict(patch))
-        updated = dict(record)
-        break
+    def apply(tx):
+        existing = tx.get(path)
+        if existing is None:
+            return None
+        if expected_job_id is not None and existing.get("biomechanics_analysis_id") != expected_job_id:
+            return None
+        updated = {**existing, **patch}
+        tx.set(path, updated)
+        return updated
 
-    if updated is None:
-        return None
+    return firestore.get_store().atomic(apply)
 
-    if sessions_file is not None:
-        _save_sessions_to_file(path, sessions)
-    else:
-        save_sessions(sessions)
-    return updated
+
+def delete_session(session_id: str) -> bool:
+    path = f"{_session_collection()}/{session_id}"
+
+    def apply(tx):
+        if tx.get(path) is None:
+            return False
+        tx.delete(path)
+        return True
+
+    return firestore.get_store().atomic(apply)
 
 
 def _project_root() -> Path:
@@ -251,9 +202,14 @@ def _resolve_project_path(path: str | Path) -> Path:
 def get_session_biomechanics(session_id: str, *, sessions_file: Path | str | None = None) -> dict[str, Any] | None:
     """Load biomechanics artifacts (metrics, report, feedback) for a session."""
     session = get_session_by_id(session_id, sessions_file=sessions_file)
-    if session is None:
-        return None
+    return read_session_biomechanics(session) if session is not None else None
 
+
+def read_session_biomechanics(
+    session: Mapping[str, Any], *, include_metrics: bool = True,
+) -> dict[str, Any]:
+    """Read saved artifacts for an already selected session."""
+    session_id = str(session["id"])
     raw_path = session.get("biomechanics_result_path")
     metrics_path: Path
     if isinstance(raw_path, str) and raw_path.strip():
@@ -262,7 +218,7 @@ def get_session_biomechanics(session_id: str, *, sessions_file: Path | str | Non
         metrics_path = _project_root() / "data" / "biomechanics" / "sessions" / str(session_id) / "metrics.json"
 
     output: dict[str, Any] = {
-        "session_id": str(session_id),
+        "session_id": session_id,
         "video_id": session.get("video_id"),
         "biomechanics_analysis_id": session.get("biomechanics_analysis_id"),
         "biomechanics_status": session.get("biomechanics_status"),
@@ -274,39 +230,53 @@ def get_session_biomechanics(session_id: str, *, sessions_file: Path | str | Non
         "errors": [],
     }
 
-    def _try_load_json(path: Path) -> Any:
-        return json.loads(path.read_text(encoding="utf-8"))
-
-    if metrics_path.exists():
+    def load_artifact(path: Path, field: str) -> None:
         try:
-            output["metrics"] = _try_load_json(metrics_path)
-        except Exception as exc:
-            output["errors"].append(f"metrics: {exc}")
-    else:
-        output["errors"].append(f"metrics_missing: {metrics_path}")
+            if isinstance(raw_path, str) and raw_path.startswith("firestore:"):
+                target = str(Path(raw_path.removeprefix("firestore:")).with_name(path.name))
+                data = artifacts.read(target)
+            else:
+                data = path.read_bytes() if path.is_file() else None
+            if data is not None:
+                output[field] = json.loads(data)
+            elif field == "metrics":
+                output["errors"].append(f"metrics_missing: {raw_path or path}")
+        except (OSError, ValueError) as exc:
+            output["errors"].append(f"{field}: {exc}")
 
-    report_path = metrics_path.with_name("comparison_report.json")
-    if report_path.exists():
-        try:
-            output["comparison_report"] = _try_load_json(report_path)
-        except Exception as exc:
-            output["errors"].append(f"comparison_report: {exc}")
-
-    feedback_path = metrics_path.with_name("feedback.json")
-    if feedback_path.exists():
-        try:
-            output["feedback"] = _try_load_json(feedback_path)
-        except Exception as exc:
-            output["errors"].append(f"feedback: {exc}")
+    if include_metrics:
+        load_artifact(metrics_path, "metrics")
+    load_artifact(metrics_path.with_name("comparison_report.json"), "comparison_report")
+    load_artifact(metrics_path.with_name("feedback.json"), "feedback")
 
     return output
 
 
+
 def append_session(session: Any) -> List[Any]:
-    sessions = load_sessions()
-    sessions.append(session)
-    save_sessions(sessions)
-    return sessions
+    add_session(session)
+    return load_sessions()
+
+
+def add_session(session: dict[str, Any], *, record_best_throw: bool = False) -> None:
+    documents = _session_documents([session])
+    path, row = next(iter(documents.items()))
+    db = firestore.get_store()
+    if not record_best_throw or not row.get("best"):
+        db.set(path, row)
+        return
+
+    fields = {
+        "logged_at": parse_iso_date(row["date"], field="logged_at").isoformat(),
+        "event": row["event"], "distance": float(row["best"]), "attempt": None, "notes": None,
+    }
+    key = randbits(52)
+
+    def write(tx):
+        _write_log(tx, "throwLogs", row["athlete_id"], key, fields)
+        tx.set(path, row)
+
+    db.atomic(write)
 
 
 def export_csv(path: Path | str) -> Path:
@@ -356,21 +326,40 @@ def _flatten(payload: Any, prefix: str = "") -> dict[str, Any]:
     return {prefix: payload} if prefix else {"value": payload}
 
 
-@contextmanager
-def open_database(readonly: bool = False) -> Iterator[sqlite3.Connection]:
-    """Context manager yielding a SQLite connection with ensured schema."""
-    _ensure_database()
-    db_path = _database_file()
-    if readonly:
-        uri = f"file:{db_path}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
-    else:
-        conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA foreign_keys = ON")
-    try:
-        yield conn
-    finally:
-        conn.close()
+
+def _append_log(name: str, athlete_id: int, **fields: Any) -> int:
+    key = randbits(52)
+    firestore.get_store().atomic(lambda tx: _write_log(tx, name, athlete_id, key, fields))
+    return key
+
+
+def _write_log(tx, name: str, athlete_id: int, key: int, fields: dict[str, Any]) -> None:
+    stamp = _now_utc().isoformat()
+    log = {"id": key, "athlete_id": athlete_id, "created_at": stamp, **fields}
+    athlete_path = f"{collection('athletes')}/{athlete_id}"
+    athlete = tx.get(athlete_path)
+    if athlete is None:
+        raise ValueError(f"Athlete {athlete_id} not found.")
+    lifts = tx.list(collection("strengthLogs"), athlete_id=athlete_id)
+    throws = tx.list(collection("throwLogs"), athlete_id=athlete_id)
+    (lifts if name == "strengthLogs" else throws).append(log)
+    lifts.sort(key=_log_order)
+    throws.sort(key=_log_order)
+    athlete.update(_log_aggregates(lifts, throws), updated_at=stamp)
+
+    tx.set(f"{collection(name)}/{key}", log)
+    tx.set(athlete_path, athlete)
+    tx.set(f"{collection('athleteTrends')}/{athlete_id}", {
+        "athlete_id": athlete_id, "snapshot": _trend_summary(lifts, throws, 28, 28), "updated_at": stamp,
+    })
+
+
+def _log_order(row: Mapping[str, Any]) -> tuple[str, str]:
+    return row["logged_at"], row.get("created_at", "")
+
+
+def _logs(name: str, athlete_id: int) -> list[dict[str, Any]]:
+    return sorted(records(name, athlete_id=athlete_id), key=_log_order)
 
 
 def log_strength_workout(
@@ -406,18 +395,10 @@ def log_strength_workout(
     load_value = float(weight_kg)
     reps_value = int(reps)
 
-    with open_database() as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO StrengthLogs (athlete_id, logged_at, exercise, load_kg, reps, notes)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (athlete_id, iso_date, exercise_name, load_value, reps_value, notes),
-        )
-        conn.commit()
-        row_id = cursor.lastrowid
-    _refresh_profile_and_trends(athlete_id)
-    return row_id
+    return _append_log(
+        "strengthLogs", athlete_id, logged_at=iso_date, exercise=exercise_name,
+        load_kg=load_value, reps=reps_value, notes=notes,
+    )
 
 
 def log_throw_distance(
@@ -452,18 +433,10 @@ def log_throw_distance(
     iso_date = parse_iso_date(logged_date, field="logged_at").isoformat()
     distance_value = float(distance)
 
-    with open_database() as conn:
-        cursor = conn.execute(
-            """
-            INSERT INTO ThrowLogs (athlete_id, event, logged_at, distance, attempt, notes)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (athlete_id, event_name, iso_date, distance_value, attempt, notes),
-        )
-        conn.commit()
-        row_id = cursor.lastrowid
-    _refresh_profile_and_trends(athlete_id)
-    return row_id
+    return _append_log(
+        "throwLogs", athlete_id, logged_at=iso_date, event=event_name,
+        distance=distance_value, attempt=attempt, notes=notes,
+    )
 
 
 def update_athlete_profile(
@@ -488,57 +461,32 @@ def update_athlete_profile(
     notes:
         Optional note string to overwrite the stored value.
     """
-    updates: list[str] = []
-    params: list[Any] = []
+    path = f"{collection('athletes')}/{athlete_id}"
 
-    with open_database() as conn:
-        cursor = conn.execute(
-            "SELECT height_cm, weight_kg, strength_benchmarks FROM Athletes WHERE id = ?",
-            (athlete_id,),
-        )
-        row = cursor.fetchone()
+    def apply(tx):
+        row = tx.get(path)
         if row is None:
             raise ValueError(f"Athlete {athlete_id} not found.")
-
-        current_height, current_weight, strength_json = row
-        updated_height = height_cm if height_cm is not None else current_height
-        updated_weight = weight_kg if weight_kg is not None else current_weight
-
         if height_cm is not None:
-            updates.append("height_cm = ?")
-            params.append(float(height_cm))
+            row["height_cm"] = float(height_cm)
         if weight_kg is not None:
-            updates.append("weight_kg = ?")
-            params.append(float(weight_kg))
-
-        bmi_value: float | None = None
-        if updated_height and updated_weight:
+            row["weight_kg"] = float(weight_kg)
+        if row.get("height_cm") and row.get("weight_kg"):
             try:
-                bmi_value = calculate_bmi(float(updated_height), float(updated_weight))
+                row["bmi"] = calculate_bmi(float(row["height_cm"]), float(row["weight_kg"]))
             except ValidationError:
-                bmi_value = None
-        if bmi_value is not None:
-            updates.append("bmi = ?")
-            params.append(bmi_value)
-
+                pass
         if new_strength_benchmarks:
-            existing = json.loads(strength_json) if strength_json else {}
-            existing.update(new_strength_benchmarks)
-            updates.append("strength_benchmarks = ?")
-            params.append(json.dumps(existing, sort_keys=True))
-
+            existing = row.get("strength_benchmarks") or {}
+            if isinstance(existing, str):
+                existing = json.loads(existing)
+            row["strength_benchmarks"] = {**existing, **new_strength_benchmarks}
         if notes is not None:
-            updates.append("notes = ?")
-            params.append(notes)
+            row["notes"] = notes
+        row["updated_at"] = _now_utc().isoformat()
+        tx.set(path, row)
 
-        if not updates:
-            return
-
-        updates.append("updated_at = CURRENT_TIMESTAMP")
-        sql = f"UPDATE Athletes SET {', '.join(updates)} WHERE id = ?"
-        params.append(athlete_id)
-        conn.execute(sql, params)
-        conn.commit()
+    firestore.get_store().atomic(apply)
 
 
 def analyze_trends(
@@ -552,29 +500,20 @@ def analyze_trends(
 
     Returns rolling averages and simple linear trend slopes (per day).
     """
+    return _trend_summary(_logs("strengthLogs", athlete_id), _logs("throwLogs", athlete_id), recent_days, baseline_days)
+
+
+def _trend_summary(
+    lifts: list[dict[str, Any]], throws: list[dict[str, Any]], recent_days: int, baseline_days: int,
+) -> dict[str, Any]:
     now = _now_utc()
     recent_start = now - timedelta(days=recent_days)
     baseline_start = recent_start - timedelta(days=baseline_days)
-
-    with open_database(readonly=True) as conn:
-        strength_rows = conn.execute(
-            """
-            SELECT logged_at, load_kg, reps
-            FROM StrengthLogs
-            WHERE athlete_id = ? AND load_kg IS NOT NULL
-            ORDER BY logged_at
-            """,
-            (athlete_id,),
-        ).fetchall()
-        throw_rows = conn.execute(
-            """
-            SELECT logged_at, distance
-            FROM ThrowLogs
-            WHERE athlete_id = ?
-            ORDER BY logged_at
-            """,
-            (athlete_id,),
-        ).fetchall()
+    strength_rows = [
+        (row["logged_at"], row["load_kg"], row.get("reps"))
+        for row in lifts if row.get("load_kg") is not None
+    ]
+    throw_rows = [(row["logged_at"], row["distance"]) for row in throws]
 
     strength_records = _strength_time_series(strength_rows)
     throw_records = _throw_time_series(throw_rows)
@@ -994,7 +933,7 @@ def generate_workout(
 
     # Helper to estimate 1RM from logs if no benchmark present.
     def _estimate_one_rm(exercise: str) -> float | None:
-        value = benchmarks.get(exercise)
+        value = lookup_benchmark_value(benchmarks, exercise)
         try:
             if isinstance(value, str):
                 value = float(value)
@@ -1005,15 +944,19 @@ def generate_workout(
             return float(value) * 1.10
         # Fall back to log-derived estimate
         try:
-            with open_database(readonly=True) as conn:
-                rows = conn.execute(
-                    "SELECT load_kg, reps FROM StrengthLogs WHERE athlete_id = ? AND exercise = ? AND load_kg IS NOT NULL AND reps IS NOT NULL",
-                    (athlete_id, exercise),
-                ).fetchall()
+            rows = [
+                (row["exercise"], row["load_kg"], row["reps"])
+                for row in _logs("strengthLogs", athlete_id)
+                if row.get("load_kg") is not None and row.get("reps") is not None
+            ]
         except Exception:
             rows = []
         ests: list[float] = []
-        for load, reps in rows:
+        for logged_exercise, load, reps in rows:
+            if not exercise_matches_canonical(str(logged_exercise), exercise) and normalize_exercise_name(
+                str(logged_exercise)
+            ) != normalize_exercise_name(exercise):
+                continue
             try:
                 load_v = float(load)
                 reps_v = int(reps)
@@ -1239,6 +1182,22 @@ def routine_to_json(
 
 VALID_METRICS = {"throw_distance", "bench_1rm", "squat_1rm", "session_load"}
 
+# Holt linear has two parameters (level + trend). A 2k+1 rule of thumb needs
+# 5 unique days before a trend estimate is stable enough to project forward.
+# Two- and three-point fits are what produced impossible 1RM / throw numbers
+# for sample athletes with a handful of logs.
+MIN_FORECAST_POINTS = 5
+# Require at least two weeks between first and last observation so a noisy
+# microcycle cannot dominate a 14-day projection.
+MIN_FORECAST_SPAN_DAYS = 14
+# (absolute min, absolute max, max relative change over a 14-day horizon)
+FORECAST_BOUNDS: dict[str, tuple[float, float, float]] = {
+    "throw_distance": (1.0, 120.0, 0.08),
+    "bench_1rm": (5.0, 400.0, 0.10),
+    "squat_1rm": (5.0, 400.0, 0.10),
+    "session_load": (0.0, 1_000_000.0, 0.35),
+}
+
 
 def _collapse_same_day(series: list[tuple[datetime, float]], reducer) -> list[tuple[datetime, float]]:
     """Collapse multiple samples recorded on the same day."""
@@ -1270,6 +1229,64 @@ def _winsorize_series(series: list[tuple[datetime, float]], z_limit: float = 3.5
     return [(series[idx][0], float(clamped[idx])) for idx in range(len(series))]
 
 
+def _insufficient_forecast(
+    metric: str,
+    *,
+    n_observations: int,
+    span_days: int | None,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "forecasts": [],
+        "model": "insufficient",
+        "confidence": None,
+        "trend": "flat",
+        "blocked": True,
+        "eligible": False,
+        "reason": reason,
+        "n_observations": int(n_observations),
+        "min_observations": MIN_FORECAST_POINTS,
+        "span_days": span_days,
+        "min_span_days": MIN_FORECAST_SPAN_DAYS,
+        "metric": metric,
+    }
+
+
+def _forecast_span_days(series: list[tuple[datetime, float]]) -> int | None:
+    if len(series) < 2:
+        return 0 if series else None
+    return max(0, int((series[-1][0] - series[0][0]).days))
+
+
+def _clamp_forecasts(
+    metric: str,
+    last_actual: float,
+    forecasts: list[tuple[str, float]],
+    *,
+    days_ahead: int,
+) -> list[tuple[str, float]]:
+    bounds = FORECAST_BOUNDS.get(metric)
+    if not bounds:
+        return forecasts
+    abs_min, abs_max, rel_14d = bounds
+    rel = float(rel_14d) * max(1.0, float(days_ahead) / 14.0)
+    lower = float(abs_min)
+    upper = float(abs_max)
+    if last_actual > 0:
+        lower = max(lower, float(last_actual) * (1.0 - rel))
+        upper = min(upper, float(last_actual) * (1.0 + rel))
+    clamped: list[tuple[str, float]] = []
+    for date_str, value in forecasts:
+        try:
+            val = float(value)
+        except (TypeError, ValueError):
+            val = float(last_actual)
+        if not math.isfinite(val):
+            val = float(last_actual)
+        clamped.append((date_str, float(min(upper, max(lower, val)))))
+    return clamped
+
+
 def predict_trends(
     athlete_id: int,
     metric: str,
@@ -1280,43 +1297,52 @@ def predict_trends(
     if metric not in VALID_METRICS:
         raise ValueError(f"metric must be one of {sorted(VALID_METRICS)}")
 
-    with open_database(readonly=True) as conn:
-        series = _fetch_metric_series(conn, athlete_id, metric)
-        if len(series) < 3:
-            synthetic = _synthetic_series_from_profile(conn, athlete_id, metric)
-            if synthetic:
-                series = synthetic
+    series = _fetch_metric_series(athlete_id, metric)
+    unmatched_hint = ""
+    if not series and metric in {"bench_1rm", "squat_1rm"} and _logs("strengthLogs", athlete_id):
+        lift = "bench press" if metric == "bench_1rm" else "back squat"
+        unmatched_hint = (
+            f" Strength logs exist but none matched {lift} "
+            "(names are compared case-insensitively, including aliases like "
+            "'Bench Press' or 'Squat')."
+        )
+    last_logged = None
     if series:
         reducer = sum if metric == "session_load" else max
         series = _collapse_same_day(series, reducer)
+        last_logged = float(series[-1][1])
         series = _winsorize_series(series)
 
-    if len(series) < 3:
-        LOGGER.warning("Not enough data to model %s for athlete %s", metric, athlete_id)
-        # If we have at least one point, return a flat projection instead of empty.
-        if len(series) == 1:
-            value = float(series[0][1])
-            last_date = series[0][0]
-            forecasts = [
-                ((last_date + timedelta(days=step)).date().isoformat(), value)
-                for step in range(1, days_ahead + 1)
-            ]
-            return {"forecasts": forecasts, "model": "flat", "confidence": 0.0, "trend": "flat"}
-        if len(series) == 2:
-            # Simple linear extrapolation for two points
-            (t0, v0), (t1, v1) = series
-            delta_days = max(1, (t1 - t0).days)
-            slope = (float(v1) - float(v0)) / delta_days
-            last_date = t1
-            forecasts = []
-            for step in range(1, days_ahead + 1):
-                val = float(v1) + slope * step
-                if val < 0:
-                    val = 0.0
-                forecasts.append(((last_date + timedelta(days=step)).date().isoformat(), val))
-            trend = "up" if slope > 0 else "down" if slope < 0 else "flat"
-            return {"forecasts": forecasts, "model": "linear_seed", "confidence": None, "trend": trend}
-        return {"forecasts": [], "model": "insufficient", "confidence": None, "trend": "flat"}
+    n_obs = len(series)
+    span_days = _forecast_span_days(series)
+    if n_obs < MIN_FORECAST_POINTS:
+        LOGGER.warning(
+            "Blocking %s forecast for athlete %s: %s unique days (need %s).",
+            metric,
+            athlete_id,
+            n_obs,
+            MIN_FORECAST_POINTS,
+        )
+        remaining = max(0, MIN_FORECAST_POINTS - n_obs)
+        reason = (
+            f"Forecasting is paused until this athlete has {MIN_FORECAST_POINTS} unique days "
+            f"of {metric.replace('_', ' ')} logs (currently {n_obs}; {remaining} more needed)."
+            f"{unmatched_hint}"
+        )
+        return _insufficient_forecast(metric, n_observations=n_obs, span_days=span_days, reason=reason)
+    if span_days is None or span_days < MIN_FORECAST_SPAN_DAYS:
+        LOGGER.warning(
+            "Blocking %s forecast for athlete %s: span %s days (need %s).",
+            metric,
+            athlete_id,
+            span_days,
+            MIN_FORECAST_SPAN_DAYS,
+        )
+        reason = (
+            f"Forecasting is paused until this athlete's {metric.replace('_', ' ')} history "
+            f"spans at least {MIN_FORECAST_SPAN_DAYS} days (currently {span_days or 0})."
+        )
+        return _insufficient_forecast(metric, n_observations=n_obs, span_days=span_days, reason=reason)
 
     series.sort(key=lambda item: item[0])
     timestamps = np.array([(ts - series[0][0]).days for ts, _ in series], dtype=float)
@@ -1432,7 +1458,9 @@ def predict_trends(
     best = min(candidates, key=lambda item: (float("inf") if np.isnan(item[3]) else item[3]))
     best_model, best_fitted, forecasts, rmse, slope_est = best
 
-    last_actual = values[-1]
+    last_actual = float(values[-1])
+    clamp_ref = float(last_logged) if last_logged is not None else last_actual
+    forecasts = _clamp_forecasts(metric, clamp_ref, forecasts, days_ahead=days_ahead)
     last_forecast = forecasts[-1][1] if forecasts else last_actual
     small_signal = value_std > 0 and abs(slope_est) < value_std * 0.01
     if slope_est > 0 and not small_signal and last_forecast > last_actual * 1.005:
@@ -1448,65 +1476,43 @@ def predict_trends(
         "model": best_model,
         "confidence": rmse,
         "trend": trend_direction,
+        "blocked": False,
+        "eligible": True,
+        "reason": None,
+        "n_observations": int(len(series)),
+        "min_observations": MIN_FORECAST_POINTS,
+        "span_days": _forecast_span_days(series),
+        "min_span_days": MIN_FORECAST_SPAN_DAYS,
+        "metric": metric,
     }
 
 
-def _fetch_metric_series(
-    conn: sqlite3.Connection,
-    athlete_id: int,
-    metric: str,
-) -> list[tuple[datetime, float]]:
+
+def _fetch_metric_series(athlete_id: int, metric: str) -> list[tuple[datetime, float]]:
     if metric == "throw_distance":
-        rows = conn.execute(
-            """
-            SELECT logged_at, distance
-            FROM ThrowLogs
-            WHERE athlete_id = ? AND distance IS NOT NULL
-            ORDER BY logged_at
-            """,
-            (athlete_id,),
-        ).fetchall()
-        return _to_time_series(rows)
+        return _to_time_series([
+            (row["logged_at"], row["distance"])
+            for row in _logs("throwLogs", athlete_id) if row.get("distance") is not None
+        ])
 
+    rows = [
+        row for row in _logs("strengthLogs", athlete_id)
+        if row.get("load_kg") is not None and row.get("reps") is not None
+    ]
     if metric in {"bench_1rm", "squat_1rm"}:
-        exercise = "bench press" if metric == "bench_1rm" else "back squat"
-        rows = conn.execute(
-            """
-            SELECT logged_at, load_kg, reps
-            FROM StrengthLogs
-            WHERE athlete_id = ? AND exercise = ? AND load_kg IS NOT NULL AND reps IS NOT NULL
-            ORDER BY logged_at
-            """,
-            (athlete_id, exercise),
-        ).fetchall()
-        one_rm_rows = []
-        for logged_at, load, reps in rows:
-            est_one_rm = float(load) * (1 + float(reps) / 30.0)
-            one_rm_rows.append((logged_at, est_one_rm))
-        return _to_time_series(one_rm_rows)
+        canonical = "bench press" if metric == "bench_1rm" else "back squat"
+        return _to_time_series([
+            (row["logged_at"], float(row["load_kg"]) * (1 + float(row["reps"]) / 30.0))
+            for row in rows if exercise_matches_canonical(str(row["exercise"]), canonical)
+        ])
 
-    if metric == "session_load":
-        rows = conn.execute(
-            """
-            SELECT logged_at, load_kg, reps
-            FROM StrengthLogs
-            WHERE athlete_id = ? AND load_kg IS NOT NULL AND reps IS NOT NULL
-            ORDER BY logged_at
-            """,
-            (athlete_id,),
-        ).fetchall()
-        load_per_day: dict[str, float] = {}
-        for logged_at, load, reps in rows:
-            date_key = str(logged_at).split("T")[0]
-            load_per_day[date_key] = load_per_day.get(date_key, 0.0) + float(load) * float(reps)
-        aggregate = [(date_key, value) for date_key, value in load_per_day.items()]
-        return _to_time_series(aggregate)
-
-    return []
+    load_per_day: dict[str, float] = defaultdict(float)
+    for row in rows:
+        load_per_day[str(row["logged_at"]).split("T")[0]] += float(row["load_kg"]) * float(row["reps"])
+    return _to_time_series(list(load_per_day.items()))
 
 
 def _synthetic_series_from_profile(
-    conn: sqlite3.Connection,
     athlete_id: int,
     metric: str,
 ) -> list[tuple[datetime, float]]:
@@ -1514,13 +1520,12 @@ def _synthetic_series_from_profile(
     Build a minimal series from stored athlete profile data when logs are absent.
     This keeps forecasts usable after only entering profile benchmarks.
     """
-    row = conn.execute(
-        "SELECT strength_benchmarks, throw_distances, updated_at, created_at FROM Athletes WHERE id = ?",
-        (athlete_id,),
-    ).fetchone()
+    row = record("athletes", athlete_id)
     if not row:
         return []
-    strength_json, throws_json, updated_at, created_at = row
+    strength_json, throws_json, updated_at, created_at = (
+        row.get(key) for key in ("strength_benchmarks", "throw_distances", "updated_at", "created_at")
+    )
     def _coerce_mapping(text: Any) -> dict[str, Any]:
         if not text:
             return {}
@@ -1580,12 +1585,12 @@ def _synthetic_series_from_profile(
             return _spread(numeric[:5])
 
     if metric == "bench_1rm":
-        bench = strength.get("bench press")
+        bench = lookup_benchmark_value(strength, "bench press")
         if bench is not None:
             return _spread([float(bench)] * 3)
 
     if metric == "squat_1rm":
-        squat = strength.get("back squat")
+        squat = lookup_benchmark_value(strength, "back squat")
         if squat is not None:
             return _spread([float(squat)] * 3)
 
@@ -1610,34 +1615,12 @@ def _synthetic_series_from_profile(
 
     return []
 
-def _fetch_athlete_profile(conn: sqlite3.Connection, athlete_id: int) -> dict[str, Any]:
-    row = conn.execute(
-        """
-        SELECT id, name, height_cm, weight_kg, bmi, strength_benchmarks, throw_distances, notes
-        FROM Athletes
-        WHERE id = ?
-        """,
-        (athlete_id,),
-    ).fetchone()
-    if row is None:
-        raise ValueError(f"Athlete {athlete_id} not found.")
-    keys = (
-        "id",
-        "name",
-        "height_cm",
-        "weight_kg",
-        "bmi",
-        "strength_benchmarks",
-        "throw_distances",
-        "notes",
-    )
-    return {key: value for key, value in zip(keys, row)}
-
 
 def get_daily_routine(athlete_id: int) -> list[dict[str, Any]]:
-    """Convenience helper for CLI to fetch profile and build the routine."""
-    with open_database(readonly=True) as conn:
-        profile = _fetch_athlete_profile(conn, athlete_id)
+    """Fetch an athlete's profile and build a routine."""
+    profile = record("athletes", athlete_id)
+    if profile is None:
+        raise ValueError(f"Athlete {athlete_id} not found.")
     return generate_workout(profile, session_date=_now_utc())
 
 
@@ -1659,7 +1642,6 @@ def record_workout_results(
     Non-strength entries (loggable=False) are ignored.
     """
     inserted_ids: list[int] = []
-    last_athlete: int | None = None
     for entry in routine_results:
         if not entry.get("loggable", True):
             continue
@@ -1683,72 +1665,29 @@ def record_workout_results(
             notes=str(notes) if notes is not None else None,
         )
         inserted_ids.append(log_id)
-        last_athlete = athlete_int
-    if inserted_ids and last_athlete is not None:
-        _refresh_profile_and_trends(last_athlete)
     return inserted_ids
 
 
-def _refresh_profile_and_trends(athlete_id: int) -> None:
-    """Recompute athlete aggregates and trend snapshots after new data."""
-    with open_database() as conn:
-        benchmark_rows = conn.execute(
-            """
-            SELECT exercise, MAX(load_kg)
-            FROM StrengthLogs
-            WHERE athlete_id = ? AND load_kg IS NOT NULL
-            GROUP BY exercise
-            """,
-            (athlete_id,),
-        ).fetchall()
-        benchmarks = {
-            exercise: float(max_load)
-            for exercise, max_load in benchmark_rows
-            if exercise and max_load is not None
-        }
 
-        throw_rows = conn.execute(
-            """
-            SELECT event, distance
-            FROM ThrowLogs
-            WHERE athlete_id = ? AND distance IS NOT NULL
-            ORDER BY logged_at DESC
-            """,
-            (athlete_id,),
-        ).fetchall()
-        throws: dict[str, list[float]] = defaultdict(list)
-        for event, distance in throw_rows:
-            if event and distance is not None:
-                if len(throws[event]) < 5:
-                    throws[event].append(float(distance))
+def _log_aggregates(lifts: list[dict[str, Any]], throw_logs: list[dict[str, Any]]) -> dict[str, Any]:
+    benchmarks: dict[str, float] = {}
+    for row in lifts:
+        exercise, load = row.get("exercise"), row.get("load_kg")
+        if exercise and load is not None:
+            benchmarks[exercise] = max(benchmarks.get(exercise, float(load)), float(load))
 
-        updates: list[str] = []
-        params: list[Any] = []
-        if benchmarks:
-            updates.append("strength_benchmarks = ?")
-            params.append(json.dumps(benchmarks, sort_keys=True))
-        if throws:
-            updates.append("throw_distances = ?")
-            params.append(json.dumps(throws, sort_keys=True))
-        if updates:
-            updates.append("updated_at = CURRENT_TIMESTAMP")
-            sql = f"UPDATE Athletes SET {', '.join(updates)} WHERE id = ?"
-            params.append(athlete_id)
-            conn.execute(sql, params)
+    throws: dict[str, list[float]] = defaultdict(list)
+    for row in reversed(throw_logs):
+        event, distance = row.get("event"), row.get("distance")
+        if event and distance is not None and len(throws[event]) < 5:
+            throws[event].append(float(distance))
 
-        trend_snapshot = analyze_trends(athlete_id)
-        if trend_snapshot:
-            conn.execute(
-                """
-                INSERT INTO AthleteTrends (athlete_id, snapshot)
-                VALUES (?, ?)
-                ON CONFLICT(athlete_id) DO UPDATE
-                SET snapshot = excluded.snapshot,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (athlete_id, json.dumps(trend_snapshot, sort_keys=True)),
-            )
-        conn.commit()
+    patch: dict[str, Any] = {}
+    if benchmarks:
+        patch["strength_benchmarks"] = benchmarks
+    if throws:
+        patch["throw_distances"] = dict(throws)
+    return patch
 
 
 def _migrate_sessions(sessions: list[Any]) -> Tuple[list[Any], bool]:

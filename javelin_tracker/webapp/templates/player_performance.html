@@ -1,0 +1,24 @@
+{% extends "app_base.html" %}
+{% from "_player_analysis.html" import analysis_cards %}
+
+{% block topbar_description %}
+<p>Review completed video analyses, comparison scores, and technique feedback from your training sessions.</p>
+{% endblock %}
+
+{% block topbar_actions %}
+<a class="btn btn-soft" href="{{ url_for('dashboard') }}">Back to dashboard</a>
+{% endblock %}
+
+{% block content %}
+<section class="panel">
+  <header class="panel-header"><h2>Completed analyses</h2></header>
+  {% if analyses %}
+  {{ analysis_cards(analyses) }}
+  {% elif profile %}
+  <p class="muted">Completed analyses will appear here after your coach analyzes one of your sessions.</p>
+  {% else %}
+  <p class="muted">Connect with a coach to see the analyses for your sessions.</p>
+  <a class="btn btn-primary" href="{{ url_for('coach_directory') }}">Find a coach</a>
+  {% endif %}
+</section>
+{% endblock %}

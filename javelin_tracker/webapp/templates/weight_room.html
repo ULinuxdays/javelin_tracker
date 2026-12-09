@@ -8,46 +8,22 @@
       <p class="muted">Plan, log, and review strength work alongside throws.</p>
     </div>
   </header>
-  {% if dashboard_onboarding and dashboard_onboarding.demo_data_active %}
-  <div class="panel-note muted small">Demo plans/logs are shown for preview. They will be cleared when you log your own strength work.</div>
-  {% endif %}
-
-  <div class="metrics-grid compact">
-    <article class="metric-card">
-      <p class="metric-label">Strength sessions</p>
-      <div class="metric-value">--</div>
-      <p class="metric-sub">Logged this block</p>
-    </article>
-    <article class="metric-card">
-      <p class="metric-label">Total sets</p>
-      <div class="metric-value">--</div>
-      <p class="metric-sub">Across recorded lifts</p>
-    </article>
-    <article class="metric-card">
-      <p class="metric-label">Primary lift</p>
-      <div class="metric-value">--</div>
-      <p class="metric-sub">Most logged exercise</p>
-    </article>
-  </div>
 
   <div class="split-grid">
     <div class="subpanel">
       <header class="panel-header">
         <div>
-          <h4>Daily plan</h4>
-          <p class="muted">Generate guidance tied to throw progress.</p>
+          <h4>Suggested workout</h4>
+          <p class="muted">Generate a plan using exercise rules and available athlete history.</p>
         </div>
       </header>
       <form id="dailyPlanForm" class="stack-form">
         <div class="form-grid">
           <label class="full">
             <span>Athlete</span>
-            <div class="athlete-select-wrapper" data-athlete-select-wrapper>
-              <select name="athlete" id="dailyPlanAthlete" data-logged-athlete-select>
-                <option value="">Select athlete</option>
-              </select>
-              <input class="athlete-custom-input" type="text" placeholder="Add new athlete" data-logged-athlete-input />
-            </div>
+            <select name="athlete" id="dailyPlanAthlete" data-athlete-select required>
+              <option value="">Select athlete</option>
+            </select>
           </label>
         </div>
         <button type="submit" class="btn btn-primary">Build plan</button>
@@ -59,7 +35,7 @@
       <header class="panel-header">
         <div>
           <h4>Quick log</h4>
-          <p class="muted">Log the sets from today’s plan without retyping names.</p>
+          <p class="muted">Enter the weight and reps you completed.</p>
         </div>
       </header>
       <div id="dailyPlanLogPanel" class="muted panel-note">Generate a plan to unlock quick logging.</div>
@@ -116,8 +92,7 @@
 <section class="panel">
   <header class="panel-header">
     <div>
-      <h3>Recent strength sessions</h3>
-      <p class="muted">Track load and density across the weight room.</p>
+      <h3>Saved strength sets</h3>
     </div>
     <label class="input-label">
       Athlete

@@ -12,5 +12,6 @@
         "transparent": true,
         "frame": false,
         "opacity": 0.9,
-    }
+    },
+    "python.terminal.useEnvFile": true
 }

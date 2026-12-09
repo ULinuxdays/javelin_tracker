@@ -1,0 +1,64 @@
+{% extends "app_base.html" %}
+
+{% block topbar_description %}
+<p>Browse coaches who are accepting connection requests.</p>
+{% endblock %}
+
+{% block content %}
+<section class="panel" aria-labelledby="directory-title">
+  <header class="panel-header">
+    <div>
+      <h2 id="directory-title">Coach directory</h2>
+      {% if connection and connection.status == 'approved' %}
+      <p class="muted">You have an active coach connection.</p>
+      {% elif connection and connection.status == 'pending' %}
+      <p class="muted">You have one pending request.</p>
+      {% endif %}
+    </div>
+    {% if connection and connection.status in ('pending', 'approved') %}
+    <a class="btn btn-soft" href="{{ url_for('view_coach_profile', coach_id=connection.coach_id) }}">View {{ 'my coach' if connection.status == 'approved' else 'requested coach' }}</a>
+    {% endif %}
+  </header>
+  <form class="directory-search" method="get" role="search" aria-label="Search coaches">
+    <label>
+      <span>Search coaches</span>
+      <input type="search" name="q" value="{{ query }}" maxlength="160" placeholder="Name, club, location, or specialty" />
+    </label>
+    <button class="btn btn-primary" type="submit">Search</button>
+    {% if query %}<a class="btn btn-ghost" href="{{ url_for('coach_directory') }}">Clear search</a>{% endif %}
+  </form>
+</section>
+
+{% if coaches %}
+<ul class="coach-directory-grid" aria-label="Available coaches">
+  {% for coach in coaches %}
+  <li class="panel coach-card">
+    <div class="coach-card__heading">
+      <span class="coach-avatar" aria-hidden="true">{{ coach.display_name[:1]|upper }}</span>
+      <div>
+        <h2>{{ coach.display_name }}</h2>
+        {% if coach.organization or coach.location %}
+        <p class="muted small">{{ [coach.organization, coach.location]|reject('equalto', '')|join(' · ') }}</p>
+        {% endif %}
+        {% if coach.contact_email %}
+        <p class="small"><a href="{{ coach.contact_email_uri }}">{{ coach.contact_email }}</a></p>
+        {% endif %}
+      </div>
+    </div>
+    {% if coach.specialties %}<p class="coach-card__specialties">{{ coach.specialties }}</p>{% endif %}
+    {% if coach.bio %}<p class="muted coach-card__bio">{{ coach.bio|truncate(145, false, '…') }}</p>{% endif %}
+    <div class="coach-card__actions">
+      <a class="btn btn-soft" href="{{ url_for('view_coach_profile', coach_id=coach.coach_id) }}" aria-label="View profile for {{ coach.display_name }}">View profile</a>
+      {% if connection and connection.coach_id == coach.coach_id and connection.status in ('pending', 'approved') %}
+      <span class="connection-status{% if connection.status == 'pending' %} connection-status--pending{% endif %}">{{ 'Connected' if connection.status == 'approved' else 'Pending' }}</span>
+      {% endif %}
+    </div>
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<section class="panel">
+  <p class="muted">{{ 'No coaches match your search.' if query else 'There are no coaches accepting requests right now.' }}</p>
+</section>
+{% endif %}
+{% endblock %}

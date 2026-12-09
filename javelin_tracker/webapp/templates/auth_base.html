@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% from "_brand.html" import brand %}
+
+{% block body %}
+<main class="auth-shell">
+  <div class="auth-frame">
+    <div class="auth-photo" aria-hidden="true"></div>
+    <section class="auth-card" aria-labelledby="auth-title">
+      <header class="auth-header">
+        {{ brand() }}
+        {% block auth_heading %}{% endblock %}
+      </header>
+      {% if error %}
+      <div class="alert" role="alert">{{ error }}</div>
+      {% endif %}
+      {% block auth_form %}{% endblock %}
+    </section>
+  </div>
+</main>
+{% endblock %}

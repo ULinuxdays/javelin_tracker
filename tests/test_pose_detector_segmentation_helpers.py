@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -58,6 +60,31 @@ def test_bbox_from_person_mask_maps_with_roi(monkeypatch):
     assert bbox == (80, 140, 130, 220)
 
 
+def test_looks_like_gpu_init_failure_and_cpu_kwargs():
+    from javelin_tracker.biomechanics.pose_estimation.pose_detector import (
+        configure_mediapipe_runtime,
+        looks_like_gpu_init_failure,
+        pose_landmarker_base_option_kwargs,
+    )
+
+    assert looks_like_gpu_init_failure(RuntimeError("Failed to create GL context / OpenGL"))
+    assert looks_like_gpu_init_failure(RuntimeError("GPU delegate initialization failed"))
+    assert not looks_like_gpu_init_failure(RuntimeError("model file not found"))
+
+    configure_mediapipe_runtime(platform="darwin")
+    kwargs = pose_landmarker_base_option_kwargs("/tmp/pose.task", force_cpu=True)
+    assert kwargs["model_asset_path"] == "/tmp/pose.task"
+
+
+def test_landmarks_collapse_to_corner_detects_piled_joints():
+    from javelin_tracker.biomechanics.pose_estimation.pose_detector import landmarks_collapse_to_corner
+
+    piled = [(0.02, 0.01, 0.0, 0.8) for _ in range(33)]
+    assert landmarks_collapse_to_corner(piled) is True
+    spread = [(0.3 + (i % 4) * 0.08, 0.25 + (i % 5) * 0.07, 0.0, 0.8) for i in range(33)]
+    assert landmarks_collapse_to_corner(spread) is False
+
+
 def test_extract_segmentation_masks_skips_channel_mismatch(monkeypatch):
     mp = pytest.importorskip("mediapipe")
     from javelin_tracker.biomechanics.pose_estimation.pose_detector import PoseDetector
@@ -74,3 +101,21 @@ def test_extract_segmentation_masks_skips_channel_mismatch(monkeypatch):
 
     masks = PoseDetector._extract_segmentation_masks_tasks(DummyResults())
     assert masks == []
+
+
+def test_extract_segmentation_masks_falls_back_on_padded_float_mask():
+    mp = pytest.importorskip("mediapipe")
+    from javelin_tracker.biomechanics.pose_estimation.pose_detector import PoseDetector
+
+    class PaddedMask:
+        image_format = mp.ImageFormat.VEC32F1
+        channels = 1
+
+        def is_contiguous(self):
+            return False
+
+        def numpy_view(self):
+            pytest.fail("Reading a padded float mask can abort MediaPipe")
+
+    results = SimpleNamespace(segmentation_masks=[PaddedMask()])
+    assert PoseDetector._extract_segmentation_masks_tasks(results) == []

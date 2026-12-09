@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import json
-
 import pytest
 
-from javelin_tracker.storage import load_sessions
+from javelin_tracker import storage
 
 
 def test_load_sessions_migrates_legacy_records(monkeypatch, tmp_path):
-    sessions_file = tmp_path / "legacy_sessions.json"
-    monkeypatch.setenv("JAVELIN_TRACKER_SESSIONS_FILE", str(sessions_file))
 
     legacy_rows = [
         {
@@ -21,9 +17,9 @@ def test_load_sessions_migrates_legacy_records(monkeypatch, tmp_path):
             "athlete": "alpha",
         }
     ]
-    sessions_file.write_text(json.dumps(legacy_rows), encoding="utf-8")
+    storage.save_sessions(legacy_rows)
 
-    sessions = load_sessions()
+    sessions = storage.load_sessions()
     assert sessions, "Expected migration to load legacy rows"
     migrated = sessions[0]
     assert migrated["event"] == "javelin"

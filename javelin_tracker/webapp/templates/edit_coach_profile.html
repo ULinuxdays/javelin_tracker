@@ -1,0 +1,51 @@
+{% extends "app_base.html" %}
+
+{% block topbar_description %}
+<p>Help players discover your program and coaching experience.</p>
+{% endblock %}
+
+{% block topbar_actions %}
+<a class="btn btn-soft" href="{{ url_for('view_coach_profile', coach_id=profile.coach_id) }}">View profile</a>
+{% endblock %}
+
+{% macro profile_field(field, label) %}
+<div>
+  <label for="coach-{{ field }}"><span>{{ label }}</span></label>
+  {% if field == 'bio' %}
+  <textarea id="coach-{{ field }}" name="{{ field }}" rows="5" maxlength="{{ limits[field] }}"{% if field in errors %} aria-invalid="true" aria-describedby="coach-{{ field }}-error"{% endif %}>{{ profile[field] }}</textarea>
+  {% else %}
+  <input id="coach-{{ field }}" type="{{ 'email' if field == 'contact_email' else 'text' }}" name="{{ field }}" value="{{ profile[field] }}" maxlength="{{ limits[field] }}"{% if field == 'display_name' %} required{% endif %}{% if field in errors %} aria-invalid="true" aria-describedby="coach-{{ field }}-error"{% endif %} />
+  {% endif %}
+  {% if field in errors %}<p class="field-error" id="coach-{{ field }}-error">{{ errors[field] }}</p>{% endif %}
+</div>
+{% endmacro %}
+
+{% block content %}
+<section class="panel coach-profile-details">
+  <header class="panel-header">
+    <div>
+      <h2>Directory profile</h2>
+      <p class="muted">These details appear to signed-in players. Your account email stays private.</p>
+    </div>
+  </header>
+  <form method="post" class="stack-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <div class="coach-profile-form">
+      {{ profile_field('display_name', 'Display name') }}
+      {{ profile_field('contact_email', 'Contact email (optional)') }}
+      {{ profile_field('organization', 'Program or club') }}
+      {{ profile_field('location', 'Location') }}
+      {{ profile_field('specialties', 'Events and specialties') }}
+      {{ profile_field('experience', 'Experience and credentials') }}
+    </div>
+    {{ profile_field('bio', 'Bio') }}
+    <label class="coach-profile-availability">
+      <input type="checkbox" name="accepting_requests" value="1"{% if profile.accepting_requests %} checked{% endif %} />
+      <span>Accept connection requests and appear in the coach directory</span>
+    </label>
+    <div class="form-actions">
+      <button class="btn btn-primary" type="submit">Save profile</button>
+    </div>
+  </form>
+</section>
+{% endblock %}

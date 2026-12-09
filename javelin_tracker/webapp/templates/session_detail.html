@@ -6,7 +6,7 @@
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin="anonymous"></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.28.5/babel.min.js" crossorigin="anonymous"></script>
   {% endif %}
 {% endblock %}
 
@@ -37,7 +37,7 @@
   </div>
 </section>
 
-<section class="panel">
+<section class="panel" id="session-analysis">
   <header class="panel-header">
     <div>
       <h3>Biomechanics</h3>
@@ -50,14 +50,15 @@
     </div>
     {% if session_record.get("biomechanics_status") %}
     <div class="tab-group" role="tablist" aria-label="Biomechanics views">
-      <button class="chip is-active" data-biomech-tab="summary" role="tab" aria-selected="true">Summary</button>
-      <button class="chip" data-biomech-tab="viewer" role="tab" aria-selected="false">View Biomechanics</button>
+      <button class="chip is-active" id="biomech-summary-tab" data-biomech-tab="summary" role="tab" aria-controls="biomech-summary-view" aria-selected="true">Summary</button>
+      <button class="chip" id="biomech-viewer-tab" data-biomech-tab="viewer" role="tab" aria-controls="biomech-viewer-view" aria-selected="false" tabindex="-1">View Biomechanics</button>
     </div>
     {% endif %}
   </header>
 
   <div class="biomech-views">
-    <div class="biomech-view is-active" data-biomech-view="summary">
+    <div class="biomech-view is-active" id="biomech-summary-view" data-biomech-view="summary"{% if session_record.get("biomechanics_status") %} role="tabpanel" aria-labelledby="biomech-summary-tab"{% endif %}>
+      {% if g.user.role != 'player' %}
       <div class="table-wrapper">
         <table class="data-table">
           <tbody>
@@ -67,8 +68,13 @@
           </tbody>
         </table>
       </div>
+      {% elif not session_record.get("biomechanics_status") %}
+      <p class="muted">No video analysis has been recorded for this session.</p>
+      {% elif not (biomechanics.get("comparison_report") or biomechanics.get("feedback")) %}
+      <p class="muted">Select View Biomechanics to review the video and measured angles.</p>
+      {% endif %}
 
-      {% if biomechanics.get("errors") %}
+      {% if biomechanics.get("errors") and g.user.role != 'player' %}
         <div class="panel-note muted small">
           <p class="section-label">Biomechanics notes</p>
           <ul class="muted small checklist">
@@ -121,9 +127,10 @@
       {% endif %}
     </div>
 
-    <div class="biomech-view" data-biomech-view="viewer">
+    <div class="biomech-view" id="biomech-viewer-view" data-biomech-view="viewer"{% if session_record.get("biomechanics_status") %} role="tabpanel" aria-labelledby="biomech-viewer-tab"{% endif %}>
       <div id="biomechanicsViewerRoot"
            data-session-id="{{ session_record.get('id') }}"
+           {% if g.user.role == 'player' %}data-read-only="true"{% endif %}
            data-athlete-name="{{ session_record.get('athlete', '') }}">
       </div>
       <noscript>

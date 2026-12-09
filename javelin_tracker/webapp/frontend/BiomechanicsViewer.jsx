@@ -1,5 +1,6 @@
 /* eslint-disable no-undef */
 /* global React, ReactDOM, Plotly */
+/** @jsxRuntime classic */
 
 (function () {
   'use strict';
@@ -38,6 +39,26 @@
       data = null;
     }
     return { response, data, rawText: text };
+  }
+
+  function renderResponsivePlot(node, traces, layout) {
+    Plotly.react(node, traces, layout, { displayModeBar: false, responsive: true });
+    let observer;
+    if ('ResizeObserver' in window) {
+      let width = node.clientWidth;
+      observer = new ResizeObserver(() => {
+        const nextWidth = node.clientWidth;
+        if (nextWidth && nextWidth !== width) {
+          Plotly.Plots.resize(node).catch(() => {});
+        }
+        width = nextWidth;
+      });
+      observer.observe(node);
+    }
+    return () => {
+      observer?.disconnect();
+      Plotly.purge(node);
+    };
   }
 
   function SeverityBadge({ status }) {
@@ -375,8 +396,7 @@
         showlegend: false,
       };
 
-      Plotly.react(node, traces, layout, { displayModeBar: false, responsive: true });
-      return () => Plotly.purge(node);
+      return renderResponsivePlot(node, traces, layout);
     }, [series.x, series.y, reference, referenceMetricName, title, windows]);
 
     const hasData = series.x.length > 1;
@@ -1032,6 +1052,7 @@
     const [playbackRate, setPlaybackRate] = useState(0.25);
     const [autoSeekDone, setAutoSeekDone] = useState(false);
     const [isStageFullscreen, setIsStageFullscreen] = useState(false);
+    const [videoError, setVideoError] = useState(false);
     const [geometryDebug, setGeometryDebug] = useState(null);
     const [debugSkeleton, setDebugSkeleton] = useState(() => {
       try {
@@ -2116,19 +2137,22 @@
       pose?.video_metadata?.width,
     ]);
 
-    const toggleFullscreen = useCallback(() => {
+    const toggleFullscreen = useCallback(async () => {
       const target = stageRef.current;
       if (!target) return;
 
-      const fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
-      if (fsEl) {
-        const exit = document.exitFullscreen || document.webkitExitFullscreen;
-        if (exit) exit.call(document);
-        return;
+      try {
+        const fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
+        if (fsEl) {
+          const exit = document.exitFullscreen || document.webkitExitFullscreen;
+          if (exit) await exit.call(document);
+          return;
+        }
+        const req = target.requestFullscreen || target.webkitRequestFullscreen;
+        if (req) await req.call(target);
+      } catch {
+        showToast('Fullscreen is unavailable in this browser.', 'error');
       }
-
-      const req = target.requestFullscreen || target.webkitRequestFullscreen;
-      if (req) req.call(target);
     }, []);
 
     const startLoop = useCallback(() => {
@@ -2399,12 +2423,12 @@
         <div className="biomech-card__header">
           <div>
             <h4>Video</h4>
-            <p className="muted small">Left: original video + overlay · Right: skeleton-only view.</p>
+            <p className="muted small">Review the video overlay and the skeleton view.</p>
           </div>
           <div className="biomech-actions no-print">
-            <button type="button" className="btn btn-ghost" onClick={toggleFullscreen}>
+            {(document.fullscreenEnabled || document.webkitFullscreenEnabled) && <button type="button" className="btn btn-ghost" onClick={toggleFullscreen}>
               {isStageFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
-            </button>
+            </button>}
             <button
               type="button"
               className={`btn ${debugSkeleton ? 'btn-soft' : 'btn-ghost'}`}
@@ -2445,6 +2469,8 @@
               disablePictureInPicture
               playsInline
               preload="metadata"
+              onError={() => setVideoError(true)}
+              onLoadedMetadata={() => setVideoError(false)}
               src={`/api/sessions/${sessionId}/biomechanics/video`}
             />
             <canvas
@@ -2475,6 +2501,7 @@
           </div>
         </div>
 
+        {videoError && <p className="alert" role="status">This browser could not play the video. H.264 MP4 works across more browsers.</p>}
         {poseLoading ? (
           <p className="muted small">Loading pose frames…</p>
         ) : poseError ? (
@@ -2730,8 +2757,7 @@
           bgcolor: 'rgba(0,0,0,0)',
         },
       };
-      Plotly.react(node, traces, layout, { displayModeBar: false, responsive: true });
-      return () => Plotly.purge(node);
+      return renderResponsivePlot(node, traces, layout);
     }, [rows]);
 
     return (
@@ -2756,7 +2782,7 @@
     );
   }
 
-  function BiomechanicsViewer({ sessionId, athleteName }) {
+  function BiomechanicsViewer({ sessionId, athleteName, readOnly }) {
     const [status, setStatus] = useState('loading');
     const [percent, setPercent] = useState(0);
     const [error, setError] = useState(null);
@@ -2982,11 +3008,11 @@
               <h4>Biomechanics processing</h4>
               <p className="muted small">This can take ~30–90 seconds depending on video length.</p>
             </div>
-            <div className="biomech-actions no-print">
+            {!readOnly && <div className="biomech-actions no-print">
               <button type="button" className="btn btn-ghost" onClick={rerun}>
                 Rerun
               </button>
-            </div>
+            </div>}
           </div>
           <div className="progress-bar" role="progressbar" aria-valuenow={percent} aria-valuemin="0" aria-valuemax="100">
             <div className="progress-bar__fill" style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
@@ -3004,11 +3030,11 @@
               <h4>Biomechanics unavailable</h4>
               <p className="muted small">{error || 'No biomechanics found for this session.'}</p>
             </div>
-            <div className="biomech-actions no-print">
+            {!readOnly && <div className="biomech-actions no-print">
               <button type="button" className="btn btn-primary" onClick={rerun}>
                 Rerun analysis
               </button>
-            </div>
+            </div>}
           </div>
         </div>
       );
@@ -3026,9 +3052,9 @@
           <button type="button" className="btn btn-soft" onClick={exportPdf}>
             Export PDF
           </button>
-          <button type="button" className="btn btn-ghost" onClick={rerun}>
+          {!readOnly && <button type="button" className="btn btn-ghost" onClick={rerun}>
             Rerun
-          </button>
+          </button>}
         </div>
 
         <div className="biomech-grid">
@@ -3079,15 +3105,26 @@
         const active = btn.dataset.biomechTab === name;
         btn.classList.toggle('is-active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.tabIndex = active ? 0 : -1;
       });
       tabViews.forEach((view) => {
         const active = view.dataset.biomechView === name;
         view.classList.toggle('is-active', active);
       });
+      if (name === 'viewer') mountInto('biomechanicsViewerRoot');
     };
 
-    tabButtons.forEach((btn) => {
+    tabButtons.forEach((btn, index) => {
       btn.addEventListener('click', () => activate(btn.dataset.biomechTab));
+      btn.addEventListener('keydown', (event) => {
+        const offset = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+        if (!offset && event.key !== 'Home' && event.key !== 'End') return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabButtons.length - 1 :
+          (index + offset + tabButtons.length) % tabButtons.length;
+        tabButtons[next].click();
+        tabButtons[next].focus();
+      });
     });
   }
 
@@ -3099,6 +3136,9 @@
     if (!sessionId) return;
     const athleteName =
       opts.athleteName != null ? String(opts.athleteName) : String(element.dataset.athleteName || '');
+    const viewer = (
+      <BiomechanicsViewer sessionId={sessionId} athleteName={athleteName} readOnly={element.dataset.readOnly === 'true'} />
+    );
 
     if (ReactDOM.createRoot) {
       let reactRoot = element.__biomechReactRoot;
@@ -3106,11 +3146,11 @@
         reactRoot = ReactDOM.createRoot(element);
         element.__biomechReactRoot = reactRoot;
       }
-      reactRoot.render(<BiomechanicsViewer sessionId={sessionId} athleteName={athleteName} />);
+      reactRoot.render(viewer);
       return;
     }
     // React 17 fallback.
-    ReactDOM.render(<BiomechanicsViewer sessionId={sessionId} athleteName={athleteName} />, element);
+    ReactDOM.render(viewer, element);
   }
 
   function unmountInto(root) {
@@ -3134,7 +3174,8 @@
 
   function boot() {
     initBiomechTabs();
-    mountInto('biomechanicsViewerRoot');
+    const root = document.getElementById('biomechanicsViewerRoot');
+    if (root && !root.closest('[data-biomech-view]:not(.is-active)')) mountInto(root);
   }
 
   if (document.readyState === 'loading') {

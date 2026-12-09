@@ -1,0 +1,2 @@
+# Allow the 100 MiB video and multipart form fields.
+wsgi_max_body_size = 106954752

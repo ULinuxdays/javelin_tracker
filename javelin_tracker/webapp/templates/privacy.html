@@ -1,40 +1,64 @@
 {% extends "app_base.html" %}
 
+{% block meta %}
+<meta name="description" content="Learn what KinemathX stores, how coaching data is used, and how to manage your records.">
+{% endblock %}
+
+{% block topbar_description %}
+<p>What KinemathX saves, how it uses your data, and how to manage your records.</p>
+{% endblock %}
+
 {% block content %}
-<section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>Privacy & data</h3>
-      <p class="muted">What we store, where it lives, and who can see it.</p>
-    </div>
-  </header>
-  <div class="summary-grid">
-    <article class="subpanel">
-      <p class="panel-label">What we store</p>
-      <ul class="quickstart-list">
-        <li>Athlete profiles (name, optional height/weight, team, notes).</li>
-        <li>Training sessions (date, event, best distance, throws, RPE, tags, notes).</li>
-        <li>Strength logs (date, exercise, load, reps, notes).</li>
-        <li>Coach accounts (name, email, hashed password, role).</li>
-      </ul>
-    </article>
-    <article class="subpanel">
-      <p class="panel-label">Where it’s stored</p>
-      <p class="muted small">Data lives in the configured database for this deployment (see your admin). Backups may retain data for a limited time before rotation.</p>
-    </article>
-    <article class="subpanel">
-      <p class="panel-label">Who can see/edit</p>
-      <ul class="quickstart-list">
-        <li><strong>Head coach:</strong> full access to roster, sessions, teams, reports, imports/exports.</li>
-        <li><strong>Assistant:</strong> log/edit sessions and athletes; no role or team management.</li>
-        <li><strong>Trainer/S&C (future):</strong> read analytics; limited write to strength/notes.</li>
-      </ul>
-      <p class="muted small">Each deployment is intended for a single program; cross-program access is not provided.</p>
-    </article>
-    <article class="subpanel">
-      <p class="panel-label">Retention & removal</p>
-      <p class="muted small">Data stays until your program owner removes it. Backups may persist for the retention window set by your host. For removal requests, contact your program admin.</p>
-    </article>
+<div class="privacy-layout">
+  <nav class="panel privacy-nav" aria-labelledby="privacy-nav-title">
+    <h2 class="panel-label" id="privacy-nav-title">On this page</h2>
+    <ul>
+      <li><a href="#records">Account &amp; training</a></li>
+      <li><a href="#video">Video &amp; analysis</a></li>
+      <li><a href="#storage">Storage &amp; access</a></li>
+      <li><a href="#browser">Cookies &amp; browser storage</a></li>
+      <li><a href="#manage">Manage your data</a></li>
+    </ul>
+  </nav>
+
+  <div class="panel privacy-sections">
+    <section id="records" aria-labelledby="privacy-records-title">
+      <h2 id="privacy-records-title">Account &amp; training</h2>
+      <p>KinemathX saves your name, email address, role, and a password hash. Athlete profiles can include names, teams, measurements, strength benchmarks, and coaching notes.</p>
+      <p>Throwing sessions and strength sets build your training history. KinemathX uses these records for summaries, forecasts, and reports.</p>
+    </section>
+
+    <section id="video" aria-labelledby="privacy-video-title">
+      <h2 id="privacy-video-title">Video &amp; analysis</h2>
+      <p>The KinemathX server processes and stores uploaded throws. Analysis can save pose landmarks, measured angles, and technique feedback.</p>
+      <p class="privacy-callout">Video playback requires sign-in. A coach and the player connected to that athlete profile can view the upload.</p>
+    </section>
+
+    <section id="storage" aria-labelledby="privacy-storage-title">
+      <h2 id="privacy-storage-title">Storage &amp; access</h2>
+      <p>Firebase Authentication handles sign-up and passwords. Cloud Firestore stores account profiles, training sessions, strength records, coach requests, uploads, and generated files. The server uses local scratch files during video and report processing.</p>
+      <p>Session logs, athlete profiles, and report downloads require sign-in. The operator of your KinemathX installation can access records in the connected Firebase project.</p>
+      <p>A coach can see the name and email of a player who requests to join. Once the coach links an approved player to a roster profile, the player can see that profile’s training history and video analysis.</p>
+      <p>Signed-in players can see the names and directory details of coaches accepting requests. Players with a pending request or an approved connection can also view their coach’s profile.</p>
+    </section>
+
+    <section id="browser" aria-labelledby="privacy-browser-title">
+      <h2 id="privacy-browser-title">Cookies &amp; browser storage</h2>
+      <p>A session cookie keeps you signed in. Your browser remembers your last selected team and event for the session form.</p>
+      <p>Your browser requests fonts from Google Fonts and loads chart and video viewer libraries from jsDelivr and UNPKG on pages that use them.</p>
+    </section>
+
+    <section id="manage" aria-labelledby="privacy-manage-title">
+      <h2 id="privacy-manage-title">Manage your data</h2>
+      <p>You can delete individual session entries in <a href="{{ url_for('logs_page') }}">Logs</a> and generate downloadable PDFs in <a href="{{ url_for('reports_page') }}">Reports</a>.</p>
+      <p>Contact the operator of your KinemathX installation to request account deletion or removal of uploaded videos, analysis files, and generated reports. They can also answer questions about retention and backups.</p>
+    </section>
   </div>
-</section>
+</div>
+{% endblock %}
+
+{% block footer %}
+<footer class="site-footer">
+  <a href="#app-content">Back to top</a>
+</footer>
 {% endblock %}

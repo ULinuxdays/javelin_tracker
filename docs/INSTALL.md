@@ -40,11 +40,10 @@ pip install -e ".[dev]"
 - `requirements.txt` locks minimum versions for quick reproduction on research machines.
 - `.[dev]` pulls in Ruff, Pytest, Build, and Twine for linting, testing, and publishing.
 
-### 4. Data directory & configuration
+### 4. Storage and configuration
 
-- Default storage lives in `<repo>/data/sessions.json`. This path is ignored by git.
-- Override the location via `export THROWS_TRACKER_DATA_DIR=/secure/storage/path` (legacy `JAVELIN_TRACKER_DATA_DIR` still works).
-- Provide `THROWS_TRACKER_SESSIONS_FILE` if you prefer a custom filename.
+- Follow the [Firebase setup](../README.md#firebase-setup) to connect the backend to Firestore.
+- Set `THROWS_TRACKER_WORKSPACE_ID` to select a CLI workspace. The default is `default`.
 - Set `THROWS_TRACKER_ROLE=athlete` (plus `THROWS_TRACKER_DEFAULT_ATHLETE=<id>`) on shared workstations so the CLI automatically scopes to a single athlete. Leave unset (coach mode) to view every athlete.
 - Use `THROWS_TRACKER_ENV=production` on servers to enable safeguards such as seed-command blocking (requires `--allow-production` overrides).
 

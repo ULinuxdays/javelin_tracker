@@ -6,8 +6,6 @@ from javelin_tracker import storage
 
 
 def test_session_migration_adds_biomechanics_fields(monkeypatch, tmp_path):
-    sessions_file = tmp_path / "sessions.json"
-    monkeypatch.setenv("JAVELIN_TRACKER_SESSIONS_FILE", str(sessions_file))
 
     legacy_rows = [
         {
@@ -19,7 +17,7 @@ def test_session_migration_adds_biomechanics_fields(monkeypatch, tmp_path):
             "athlete": "alpha",
         }
     ]
-    sessions_file.write_text(json.dumps(legacy_rows), encoding="utf-8")
+    storage.save_sessions(legacy_rows)
 
     sessions = storage.load_sessions()
     assert sessions
@@ -37,24 +35,19 @@ def test_session_migration_adds_biomechanics_fields(monkeypatch, tmp_path):
 
 def test_update_session_by_id_persists_patch(tmp_path):
     sessions_file = tmp_path / "sessions.json"
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "sess1",
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": "sess1",
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+        }
+    ], sessions_file=sessions_file)
 
     updated = storage.update_session_by_id(
         "sess1",
@@ -83,26 +76,21 @@ def test_get_session_biomechanics_loads_artifacts(tmp_path):
     report_path.write_text(json.dumps({"overall_score": 85, "top_issues": []}), encoding="utf-8")
     feedback_path.write_text(json.dumps([{"metric_name": "wrist_speed", "feedback_text": "Keep the hand fast."}]), encoding="utf-8")
 
-    sessions_file.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "sess1",
-                    "date": "2024-01-01",
-                    "best": 60.0,
-                    "throws": [60.0],
-                    "duration_minutes": 0.0,
-                    "load": 0.0,
-                    "athlete": "alpha",
-                    "event": "javelin",
-                    "schema_version": 2,
-                    "biomechanics_status": "complete",
-                    "biomechanics_result_path": str(metrics_path),
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    storage.save_sessions([
+        {
+            "id": "sess1",
+            "date": "2024-01-01",
+            "best": 60.0,
+            "throws": [60.0],
+            "duration_minutes": 0.0,
+            "load": 0.0,
+            "athlete": "alpha",
+            "event": "javelin",
+            "schema_version": 2,
+            "biomechanics_status": "complete",
+            "biomechanics_result_path": str(metrics_path),
+        }
+    ], sessions_file=sessions_file)
 
     payload = storage.get_session_biomechanics("sess1", sessions_file=sessions_file)
     assert payload is not None

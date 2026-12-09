@@ -4,27 +4,21 @@ from javelin_tracker.storage import (
     get_daily_routine,
     log_strength_workout,
     log_throw_distance,
-    open_database,
+    named_record,
+    update_athlete_profile,
     record_workout_results,
 )
 
 
-def _create_athlete(conn, name: str) -> int:
-    cursor = conn.execute(
-        """
-        INSERT INTO Athletes (name, height_cm, weight_kg, bmi)
-        VALUES (?, ?, ?, ?)
-        """,
-        (name, 185.0, 90.0, 90.0 / (1.85**2)),
-    )
-    conn.commit()
-    return cursor.lastrowid
+def _create_athlete(name: str) -> int:
+    athlete_id = named_record("athletes", name)
+    update_athlete_profile(athlete_id, height_cm=185.0, weight_kg=90.0)
+    return athlete_id
 
 
 def test_generate_workout_adjusts_after_improvement(tmp_path, monkeypatch):
     monkeypatch.setenv("THROWS_TRACKER_DATA_DIR", str(tmp_path))
-    with open_database() as conn:
-        athlete_id = _create_athlete(conn, "alpha")
+    athlete_id = _create_athlete("alpha")
 
     # Baseline logs (moderate loads/distances).
     log_strength_workout(athlete_id, "2024-01-01", "back squat", 120.0, 5)

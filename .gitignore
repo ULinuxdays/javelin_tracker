@@ -4,6 +4,10 @@ __pycache__/
 .DS_Store
 data/
 build/
+.env
+.env.*
+!.env.example
+/secrets/
 
 # Local-only biomechanics debug artifacts (videos/frames can be large and copyrighted)
 debug_assets/videos/*

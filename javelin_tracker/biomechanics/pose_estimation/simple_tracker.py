@@ -25,11 +25,24 @@ logger = logging.getLogger(__name__)
 _mp = None
 _mp_pose = None
 
+# Hold the last good pose for at most this many missed frames, then drop it.
+# Longer holds keep decaying confidence on a stale skeleton and look like the
+# joints are sliding toward a corner after a detection gap.
+_MAX_HOLD_MISS_FRAMES = 2
+
 
 def _get_mediapipe():
     """Lazy load MediaPipe."""
     global _mp, _mp_pose
     if _mp is None:
+        try:
+            from javelin_tracker.biomechanics.pose_estimation.pose_detector import (
+                configure_mediapipe_runtime,
+            )
+
+            configure_mediapipe_runtime()
+        except Exception:
+            pass
         import mediapipe as mp
         _mp = mp
         _mp_pose = mp.solutions.pose
@@ -187,6 +200,7 @@ class SimplePoseTracker:
         self.frame_count = 0
         self.fps = 30.0
         self._last_landmarks: Optional[List[LandmarkTuple]] = None
+        self._miss_streak = 0
 
     def set_fps(self, fps: float):
         """Set the video FPS for proper timing."""
@@ -228,15 +242,24 @@ class SimplePoseTracker:
         # Extract landmarks
         if results.pose_landmarks is None:
             logger.debug("Frame %s: No pose detected", frame_idx or self.frame_count)
-            # Hold previous landmarks with a gentle confidence decay (0.7x) so that
-            # downstream Kalman/interpolation still has stable anchor points for the
-            # missing frame. 0.5x was too aggressive and marked too many frames invalid.
-            if self._last_landmarks is not None:
-                return [(x, y, z, v * 0.7) for x, y, z, v in self._last_landmarks]
+            self._miss_streak += 1
+            # Hold previous landmarks briefly so a 1-2 frame blink does not
+            # drop the skeleton, then emit empty joints (conf=0) and reset
+            # the filter so we do not interpolate toward a corner.
+            if self._last_landmarks is not None and self._miss_streak <= _MAX_HOLD_MISS_FRAMES:
+                decay = 0.5 ** self._miss_streak
+                return [(x, y, z, v * decay) for x, y, z, v in self._last_landmarks]
+            if self.filter is not None:
+                self.filter.reset()
+            self._last_landmarks = None
             return self._empty_landmarks()
 
         landmarks: List[LandmarkTuple] = []
         t = (frame_idx or self.frame_count) / self.fps
+        resumed_after_gap = self._miss_streak > _MAX_HOLD_MISS_FRAMES
+        if resumed_after_gap and self.filter is not None:
+            self.filter.reset()
+        self._miss_streak = 0
 
         for idx, lm in enumerate(results.pose_landmarks.landmark):
             x, y, z = float(lm.x), float(lm.y), float(lm.z)
@@ -270,6 +293,7 @@ class SimplePoseTracker:
         """Reset the tracker state."""
         self.frame_count = 0
         self._last_landmarks = None
+        self._miss_streak = 0
         if self.filter is not None:
             self.filter.reset()
         # Reset MediaPipe by recreating with the original init parameters.

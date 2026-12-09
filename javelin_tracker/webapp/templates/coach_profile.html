@@ -1,0 +1,64 @@
+{% extends "app_base.html" %}
+
+{% block topbar_description %}
+{% if profile.organization or profile.location %}
+<p>{{ [profile.organization, profile.location]|reject('equalto', '')|join(' · ') }}</p>
+{% endif %}
+{% endblock %}
+
+{% block topbar_actions %}
+{% if own_profile %}
+<a class="btn btn-primary" href="{{ url_for('edit_coach_profile') }}">Edit profile</a>
+{% else %}
+<a class="btn btn-soft" href="{{ url_for('coach_directory') }}">Back to directory</a>
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<div class="coach-profile-layout">
+  <section class="panel coach-profile-details">
+    <header class="panel-header"><h2>About the coach</h2></header>
+    {% if profile.bio %}
+    <p class="coach-bio">{{ profile.bio }}</p>
+    {% elif not profile.specialties and not profile.experience and not profile.contact_email %}
+    <p class="muted">Coaching details will appear here when added.</p>
+    {% endif %}
+    {% if profile.specialties or profile.experience or profile.contact_email %}
+    <dl class="coach-profile-facts">
+      {% if profile.contact_email %}<div><dt>Contact email</dt><dd><a href="{{ profile.contact_email_uri }}">{{ profile.contact_email }}</a></dd></div>{% endif %}
+      {% if profile.specialties %}<div><dt>Events and specialties</dt><dd>{{ profile.specialties }}</dd></div>{% endif %}
+      {% if profile.experience %}<div><dt>Experience and credentials</dt><dd>{{ profile.experience }}</dd></div>{% endif %}
+    </dl>
+    {% endif %}
+  </section>
+  <section class="panel coach-connect-panel">
+    <header class="panel-header"><h2>Coach connection</h2></header>
+    {% if own_profile %}
+    <p class="muted">{{ 'Your profile is listed in the coach directory.' if profile.accepting_requests else 'New connection requests are paused.' }}</p>
+    {% elif linked_coach %}
+      {% if connection.status == 'approved' %}
+      <span class="connection-status">Connected</span>
+      <p class="muted">This is your current coach.</p>
+      <a class="btn btn-soft" href="{{ url_for('player_performance') }}">View my analysis</a>
+      {% else %}
+      <span class="connection-status connection-status--pending">Request pending</span>
+      <p class="muted">Your coach can accept or decline the request.</p>
+      <form method="post" action="{{ url_for('cancel_coach_request', request_id=connection.id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+        <button class="btn btn-ghost" type="submit">Cancel request</button>
+      </form>
+      {% endif %}
+    {% elif connection %}
+      <p class="muted">{{ 'You already have a coach. Each player can connect to one coach.' if connection.status == 'approved' else 'Cancel your pending request before requesting a different coach.' }}</p>
+      <a class="btn btn-soft" href="{{ url_for('dashboard') }}">Open dashboard</a>
+    {% else %}
+    <p class="muted">Send a request to join this coach’s roster. Each player can connect to one coach.</p>
+    <form method="post" action="{{ url_for('request_coach') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="coach_id" value="{{ profile.coach_id }}" />
+      <button class="btn btn-primary" type="submit">Request to connect</button>
+    </form>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

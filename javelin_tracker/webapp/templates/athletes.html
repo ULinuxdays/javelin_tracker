@@ -8,9 +8,6 @@
       <p class="muted">Roster control, vitals, and strength standards for ThrowAI.</p>
     </div>
   </header>
-  {% if dashboard_onboarding and dashboard_onboarding.demo_data_active %}
-  <div class="panel-note muted small">Demo athletes are shown for preview. They will disappear after you add your own athletes.</div>
-  {% endif %}
   <div class="split-grid athletes-layout">
     <div class="subpanel">
       <header class="panel-header">
@@ -26,7 +23,7 @@
         </div>
       </header>
       <div class="table-wrapper">
-        <table class="data-table" id="athletesTable">
+        <table class="data-table" id="athletesTable" data-mobile-cards="true">
           <thead>
             <tr>
               <th>Name</th>
@@ -116,10 +113,11 @@
       <form id="teamForm" class="stack-form">
         <label>
           <span>Team name</span>
-          <input type="text" name="name" placeholder="Men's Javelin" required />
+          <input type="text" name="name" placeholder="Men's Javelin" aria-describedby="teamFormStatus" required />
         </label>
         <div class="form-actions">
           <button type="submit" class="btn btn-primary">Create team</button>
+          <p class="small" id="teamFormStatus" role="status"></p>
         </div>
       </form>
       {% else %}

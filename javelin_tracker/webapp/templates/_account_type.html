@@ -1,0 +1,13 @@
+<fieldset class="account-type">
+  <legend>Account type</legend>
+  <div class="account-type__options">
+    <label>
+      <input type="radio" name="account_type" value="coach"{% if account_type != 'player' %} checked{% endif %} />
+      <span>Coach</span>
+    </label>
+    <label>
+      <input type="radio" name="account_type" value="player"{% if account_type == 'player' %} checked{% endif %} />
+      <span>Player</span>
+    </label>
+  </div>
+</fieldset>

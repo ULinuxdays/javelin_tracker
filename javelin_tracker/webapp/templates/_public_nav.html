@@ -1,0 +1,16 @@
+{% from "_brand.html" import brand %}
+{% from "_icons.html" import icon %}
+
+{% macro public_nav() %}
+<header class="public-header">
+  <div class="landing-width public-header__inner">
+    {{ brand() }}
+    <nav class="public-nav" aria-label="Main navigation">
+      <a class="public-nav__home" href="{{ url_for('landing') }}"{% if request.endpoint == 'landing' %} aria-current="page"{% endif %}>Home</a>
+      <a class="public-nav__features" href="{{ url_for('landing', _anchor='workflow') }}">Features</a>
+      <a class="public-nav__login" href="{{ url_for('login') }}">Sign in</a>
+      <a class="btn btn-primary" href="{{ url_for('register') }}">Get started {{ icon('arrow-up-right', 17) }}</a>
+    </nav>
+  </div>
+</header>
+{% endmacro %}

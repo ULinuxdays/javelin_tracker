@@ -139,22 +139,14 @@ def test_quality_validation_scoring():
 def test_flask_upload_endpoint_creates_job(monkeypatch, tmp_path):
     from javelin_tracker.webapp import routes_biomechanics as rb
 
-    if hasattr(rb, "EXECUTOR"):
-        try:
-            rb.EXECUTOR.shutdown(wait=False)
-        except Exception:
-            pass
-
-    rb.BIOMECH_DIR = tmp_path / "biomech"
-    rb.VIDEO_DIR = rb.BIOMECH_DIR / "videos"
-    rb.DB_PATH = rb.BIOMECH_DIR / "jobs.db"
+    monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech")
+    monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
 
     class DummyExecutor:
         def submit(self, fn, *args, **kwargs):
             fn(*args, **kwargs)
 
-    rb.EXECUTOR = DummyExecutor()
-    rb._init_db()
+    monkeypatch.setattr(rb, "EXECUTOR", DummyExecutor())
 
     def fake_process(job_id, session_id, path):
         rb._update_job(job_id, "complete", 100.0, session_id=session_id)
@@ -179,22 +171,14 @@ def test_flask_upload_endpoint_creates_job(monkeypatch, tmp_path):
 def test_flask_progress_endpoint_returns_status(monkeypatch, tmp_path):
     from javelin_tracker.webapp import routes_biomechanics as rb
 
-    if hasattr(rb, "EXECUTOR"):
-        try:
-            rb.EXECUTOR.shutdown(wait=False)
-        except Exception:
-            pass
-
-    rb.BIOMECH_DIR = tmp_path / "biomech2"
-    rb.VIDEO_DIR = rb.BIOMECH_DIR / "videos"
-    rb.DB_PATH = rb.BIOMECH_DIR / "jobs.db"
+    monkeypatch.setattr(rb, "BIOMECH_DIR", tmp_path / "biomech2")
+    monkeypatch.setattr(rb, "VIDEO_DIR", rb.BIOMECH_DIR / "videos")
 
     class DummyExecutor:
         def submit(self, fn, *args, **kwargs):
             fn(*args, **kwargs)
 
-    rb.EXECUTOR = DummyExecutor()
-    rb._init_db()
+    monkeypatch.setattr(rb, "EXECUTOR", DummyExecutor())
 
     app = Flask(__name__)
     rb.register_biomechanics_api(app)

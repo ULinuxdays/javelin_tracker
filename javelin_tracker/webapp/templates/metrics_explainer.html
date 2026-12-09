@@ -2,81 +2,17 @@
 
 {% block content %}
 <section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>How we calculate load & readiness</h3>
-      <p class="muted">Plain-language formulas so you can trust the dashboard, analytics, and reports.</p>
-    </div>
-  </header>
-  <div class="summary-grid">
-    <article class="subpanel">
-      <p class="panel-label">Why it matters</p>
-      <p>We track training stress so you can spot spikes, balance intensity, and reduce injury risk while chasing PBs.</p>
-    </article>
-    <article class="subpanel">
-      <p class="panel-label">Units & windows</p>
-      <ul class="checklist">
-        <li class="done"><span class="check-icon"></span><div><strong>Distance</strong> — meters (m)</div></li>
-        <li class="done"><span class="check-icon"></span><div><strong>Load</strong> — arbitrary units (AU) = RPE × duration (minutes)</div></li>
-        <li class="done"><span class="check-icon"></span><div><strong>RPE</strong> — 1–10 perceived effort</div></li>
-        <li class="done"><span class="check-icon"></span><div><strong>Windows</strong> — acute = last 7 days (average), chronic = last 28 days (average)</div></li>
-      </ul>
-    </article>
-  </div>
+  <header class="panel-header"><h2>Session load</h2></header>
+  <p>Multiply the recorded session duration in minutes by the recorded rating of perceived exertion (RPE). The result is shown in arbitrary units (AU). Sessions without RPE or a positive duration contribute zero to the load total.</p>
 </section>
 
 <section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>Session load</h3>
-      <p class="muted">What a single session contributes.</p>
-    </div>
-  </header>
-  <p><strong>Formula:</strong> Session load = RPE × duration (minutes).</p>
-  <p class="muted small">Example: 45 min × RPE 7 = 315 AU (arbitrary units). Throws/implements still matter, but RPE × time captures internal load consistently.</p>
-  <p class="muted small">We also store event, notes, tags, and implement weight to keep context.</p>
+  <header class="panel-header"><h2>Workload flags</h2></header>
+  <p>The app totals session load by recorded training day. It compares rolling averages over up to 7 and 28 logged days for the acute-to-chronic workload ratio (ACWR), with at least 3 and 7 logged days, respectively. The app also uses exponentially weighted averages and measures of load variation and strain when assigning flags.</p>
 </section>
 
-<section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>Weekly / block load</h3>
-      <p class="muted">Averages and variability that feed ACWR and strain.</p>
-    </div>
-  </header>
-  <ul class="quickstart-list">
-    <li><strong>Acute load (7d mean):</strong> Average daily load across the last 7 days.</li>
-    <li><strong>Chronic load (28d mean):</strong> Average daily load across the last 28 days.</li>
-    <li><strong>Monotony:</strong> 7-day mean ÷ 7-day standard deviation (flagging repetitive, non-varied training).</li>
-    <li><strong>Strain:</strong> 7-day load sum × monotony — highlights heavy weeks with little variation.</li>
-    <li><strong>Blocks:</strong> If you define blocks, we still surface the most recent acute/chronic/monotony signals.</li>
-  </ul>
-</section>
-
-<section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>ACWR (acute:chronic workload ratio)</h3>
-      <p class="muted">Flags sudden spikes by comparing short-term to longer-term load.</p>
-    </div>
-  </header>
-  <p><strong>Formula:</strong> ACWR = Acute 7-day <em>average</em> ÷ Chronic 28-day <em>average</em>.</p>
-  <p class="muted small">Typical guidance: keep ACWR near 0.8–1.3 to avoid abrupt spikes. We also bump risk if monotony is high or weekly strain is excessive.</p>
-</section>
-
-<section class="panel">
-  <header class="panel-header">
-    <div>
-      <h3>Readiness signals</h3>
-      <p class="muted">How we surface readiness and risk cues.</p>
-    </div>
-  </header>
-  <ul class="quickstart-list">
-    <li>We look at load trends, ACWR, monotony/strain, and RPE averages in your selected window.</li>
-    <li>“Risk” tags appear when acute load exceeds the sweet spot <em>or</em> when monotony/strain stay high without variation.</li>
-    <li>Readiness multipliers are driven by trend slopes, percent changes, and effect sizes (recent vs baseline).</li>
-    <li>Use tags/notes to capture context (surface, wind, technical focus) that informs decisions.</li>
-  </ul>
-  <div class="panel-note muted small">These metrics are guidance to support coaching decisions and should complement your observation and medical input.</div>
+<section class="panel" id="forecasts">
+  <header class="panel-header"><h2>Forecasts</h2></header>
+  <p>Forecasts project a selected measure from that athlete’s recorded history. Each measure needs at least 5 logged days spanning 14 calendar days. RMSE measures how closely the fitted model matches past observations.</p>
 </section>
 {% endblock %}

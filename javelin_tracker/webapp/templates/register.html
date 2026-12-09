@@ -1,37 +1,29 @@
-{% extends "base.html" %}
+{% extends "auth_base.html" %}
 
-{% block body %}
-<main class="auth-shell" data-page="register">
-  <section class="auth-card">
-    <div class="auth-header">
-      <div class="auth-brand">
-        <span class="brand-dot"></span>
-        <div>
-          <p class="eyebrow muted">KinemathX</p>
-          <h1>Create account</h1>
-        </div>
-      </div>
-      <p class="muted">Separate spaces keep each coach’s data isolated.</p>
-    </div>
-    {% if error %}
-    <div class="alert">{{ error }}</div>
-    {% endif %}
+{% block title %}Create an account | KinemathX{% endblock %}
+
+{% block auth_heading %}
+<h1 id="auth-title">Create an account</h1>
+<p class="muted">Set up a coaching workspace or join your coach as a player.</p>
+{% endblock %}
+
+{% block auth_form %}
     <form method="post" class="stack-form">
+      {% include "_account_type.html" %}
       <label>
         <span>Name</span>
-        <input type="text" name="name" placeholder="Coach" required />
+        <input type="text" name="name" autocomplete="name" maxlength="120" value="{{ request.form.get('name', '') }}" required />
       </label>
       <label>
         <span>Email</span>
-        <input type="email" name="email" placeholder="coach@example.com" required />
+        <input type="email" name="email" autocomplete="email" value="{{ request.form.get('email', '') }}" required />
       </label>
-      <label>
-        <span>Password</span>
-        <input type="password" name="password" required />
-      </label>
+      <div>
+        <label for="newPassword"><span>Password</span></label>
+        <input type="password" id="newPassword" name="password" autocomplete="new-password" minlength="8" aria-describedby="passwordHelp" required />
+        <small class="muted" id="passwordHelp">Use at least 8 characters.</small>
+      </div>
       <button type="submit" class="btn btn-primary">Create account</button>
-      <p class="muted small">Already have an account? <a href="{{ url_for('login') }}">Sign in</a></p>
+      <p class="muted small">Already have an account? <a href="{{ url_for('login', account_type=account_type) }}">Sign in</a></p>
     </form>
-  </section>
-</main>
 {% endblock %}

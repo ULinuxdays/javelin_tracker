@@ -1,0 +1,20 @@
+{% macro analysis_cards(analyses) %}
+<ul class="player-analysis-list">
+  {% for analysis in analyses %}
+  {% set session = analysis.session %}
+  <li class="subpanel player-analysis-card">
+    <header class="panel-header">
+      <div>
+        <h3>{{ session.event|replace('_', ' ')|title }} video analysis</h3>
+        <p class="muted small">{{ session.date }}{% if session.best is number %} · {{ '%.2f m'|format(session.best) }}{% endif %}</p>
+      </div>
+      {% if analysis.score is number %}
+      <p class="analysis-score">Comparison score {{ '%.1f'|format(analysis.score) }}</p>
+      {% endif %}
+    </header>
+    {% if analysis.cue %}<p class="player-analysis-cue">{{ analysis.cue }}</p>{% endif %}
+    <a class="btn btn-soft" href="{{ url_for('session_detail_page', session_id=session.id, _anchor='session-analysis') }}">Open analysis</a>
+  </li>
+  {% endfor %}
+</ul>
+{% endmacro %}

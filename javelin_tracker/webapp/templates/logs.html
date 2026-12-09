@@ -1,19 +1,11 @@
 {% extends "app_base.html" %}
 
 {% block content %}
-<div class="mini-banner" id="loadRiskBanner">
-  <div class="mini-banner__text">
-    <strong>Load today:</strong> <span id="bannerLoadValue">--</span> ·
-    <strong>Risk:</strong> <span id="bannerRiskLevel">--</span>
-  </div>
-  <a class="muted small" href="{{ url_for('analytics_page') }}#load-readiness" title="ACWR compares short-term load to chronic load to flag risk.">See why</a>
-</div>
-
 <section class="panel">
   <header class="panel-header">
     <div>
       <h3>Logs</h3>
-      <p class="muted">Throws and strength history in one command center view.</p>
+      <p class="muted">Saved throwing sessions and strength sets.</p>
     </div>
     <div class="tab-group" role="tablist">
       <button class="chip is-active" data-log-tab="throws" role="tab" aria-selected="true">Throws log</button>
@@ -24,9 +16,6 @@
   <div class="log-views">
     <div class="log-view is-active" data-log-view="throws">
       <button class="btn btn-ghost filter-toggle" id="filterToggle">Filters</button>
-      {% if dashboard_onboarding and dashboard_onboarding.demo_data_active %}
-      <div class="panel-note muted small">Demo data shown to preview how logs work. It will disappear as soon as you log a real session.</div>
-      {% endif %}
       <div class="filter-bar collapsible">
         <label class="input-label">
           Event
@@ -34,7 +23,7 @@
         </label>
         <label class="input-label">
           Team
-          <select id="teamFilter">
+          <select id="teamFilter" data-team-filter>
             <option value="all">All teams</option>
           </select>
         </label>
@@ -82,9 +71,6 @@
           Athlete
           <select id="strengthFilter"></select>
         </label>
-        {% if dashboard_onboarding and dashboard_onboarding.demo_data_active %}
-        <div class="panel-note muted small">Demo data shown to preview strength logs. It will disappear as soon as you log a real lift.</div>
-        {% endif %}
       </div>
       <div class="table-wrapper">
         <table class="data-table" data-mobile-cards="true">
