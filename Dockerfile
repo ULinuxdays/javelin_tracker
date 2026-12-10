@@ -22,9 +22,10 @@ COPY config ./config
 COPY demo ./demo
 COPY scripts/docker-entrypoint.sh ./scripts/docker-entrypoint.sh
 
+# Hypercorn 0.18.0 fails to send WSGI headers for empty responses such as 304.
 RUN python -m pip install --upgrade pip \
     && sed 's/^opencv-python>=.*/opencv-python-headless==4.11.0.86/' requirements.txt > /tmp/javelin-requirements.txt \
-    && python -m pip install . -r /tmp/javelin-requirements.txt 'hypercorn>=0.17.3,<0.19'
+    && python -m pip install . -r /tmp/javelin-requirements.txt 'hypercorn==0.17.3'
 
 RUN groupadd --system throws && useradd --system --gid throws --home /app throws
 RUN chown -R throws:throws /app
